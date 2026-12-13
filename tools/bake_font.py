@@ -67,6 +67,15 @@ def charset():
     cs |= src_chars
     cs.discard("\n")
     cs.add(" ")
+
+    # 拼音输入法的候选字：整批烘进图集，否则选字时缺字显示成空白
+    py_chars_path = os.path.join("tools", "_pinyin_chars.txt")
+    if os.path.exists(py_chars_path):
+        pyc = set(open(py_chars_path, encoding="utf-8").read())
+        new = pyc - cs
+        cs |= pyc
+        print("从拼音候选表补入 %d 个字" % len(new))
+
     if extra:
         print("从 main.c 补入 %d 个字: %s" % (len(extra), "".join(sorted(extra))))
     return sorted(cs)

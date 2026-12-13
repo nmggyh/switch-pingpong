@@ -16,4 +16,7 @@ int  data_append(const char *header, const char *row);
 /* 本机时间字符串 "2026-12-13 23:10"（按东八区） */
 int  data_timestamp(char *buf, int n);
 
+/* 写逐分明细到独立文件 detail_YYYYMMDD_HHMMSS.csv（整段一次写，带 BOM） */
+int  data_write_detail(const char *content);
+
 const char *data_path(void);

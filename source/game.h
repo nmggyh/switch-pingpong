@@ -37,7 +37,7 @@ typedef struct {
     short s0, s1;
     short played;
     short deuce, deuceFrom;
-    short flip, decidedDone, curveLen;
+    short flip, decidedDone, curveLen, logLen;
     short srvTeam, servesLeft;
     short srvCnt0, srvCnt1;
     unsigned char g0, g1, phase;
@@ -47,6 +47,16 @@ typedef struct {
     unsigned char game;
     short s0, s1;
 } GameCurve;
+
+/* 逐分明细（无时间戳）：局号 / 局内第几分 / 得分方 / 得分后比分 / 发球方 / 标记 */
+typedef struct {
+    unsigned char game;      /* 局号，1 起 */
+    unsigned char no;        /* 本局第几分，1 起（不含让分） */
+    unsigned char team;      /* 得分方 0/1 */
+    unsigned char s0, s1;    /* 得分后比分 */
+    unsigned char server;    /* 这一分的发球方 0/1（得分前） */
+    unsigned char flag;      /* 0 普通 1 局点 2 赛点 3 平分 4 局末 5 赛末 */
+} PointLog;
 
 typedef struct {
     GameMode mode;
@@ -84,6 +94,9 @@ typedef struct {
 
     int curveLen;
     GameCurve curve[GAME_MAX_POINTS];
+
+    int logLen;
+    PointLog log[GAME_MAX_POINTS];
 } Game;
 
 void game_reset(Game *g);                       /* 清空、回到第一局 */

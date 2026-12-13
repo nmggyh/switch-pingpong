@@ -138,3 +138,44 @@ int data_append(const char *header, const char *row)
     if (g_err == 0) g_err = 0xFFFFFFFFu;   /* 能 stat 却写不进去 */
     return 0;
 }
+
+/* 逐分明细：文件名带时间戳，避免覆盖往场。整段一次写入。 */
+int data_write_detail(const char *content)
+{
+    char fname[64], path[96];
+    u64 ts = 0;
+    struct tm *lt;
+    time_t t;
+
+    if (!content || !data_mount()) return 0;
+
+    timeInitialize();
+    if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &ts)) || ts == 0)
+        ts = (u64)time(NULL) * 1000000000ULL;
+    t = (time_t)(ts / 1000000000ULL + 8 * 3600);
+    lt = gmtime(&t);
+    if (lt)
+        snprintf(fname, sizeof(fname), "detail_%04d%02d%02d_%02d%02d%02d.csv",
+                 lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday,
+                 lt->tm_hour, lt->tm_min, lt->tm_sec);
+    else
+        snprintf(fname, sizeof(fname), "detail_%llu.csv", (unsigned long long)ts);
+
+    /* g_path 形如 sdmc:/switch/pingpong/matches.csv，取其目录 */
+    const char *slash = strrchr(g_path, '/');
+    if (slash) {
+        int dirlen = (int)(slash - g_path);
+        snprintf(path, sizeof(path), "%.*s/%s", dirlen, g_path, fname);
+    } else {
+        snprintf(path, sizeof(path), "sdmc:/%s", fname);
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { remount(); f = fopen(path, "wb"); }
+    if (!f) { if (g_err == 0) g_err = 0xFFFFFFFFu; return 0; }
+
+    fputs("\xEF\xBB\xBF", f);   /* UTF-8 BOM */
+    fputs(content, f);
+    fclose(f);
+    return 1;
+}

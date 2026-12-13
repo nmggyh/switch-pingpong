@@ -25,6 +25,7 @@
 #include "audio.h"
 #include "i18n.h"
 #include "data.h"
+#include "pinyin_data.h"
 
 #define W 1280
 #define H 720
@@ -33,10 +34,13 @@
 /*  设置                                                               */
 /* ------------------------------------------------------------------ */
 
+#define NAME_MAX 24
+
 typedef struct {
     int mode, bestOf, target;
     int handi[2];
     int nameIdx[4];
+    char names[4][NAME_MAX];   /* 自定义姓名（拼音录入），空则用预设名册 */
     int theme, palette, lang;
     int voiceMode;      /* 0 每分  1 关键分  2 关 */
     int confirm;        /* 0 关  1 双击确认 */
@@ -55,7 +59,7 @@ static Settings S;
 static Theme TH;
 static Game G;
 
-enum { SCR_SETUP = 0, SCR_PLAY, SCR_STATS };
+enum { SCR_SETUP = 0, SCR_PLAY, SCR_STATS, SCR_NAME };
 
 static int g_screen = SCR_SETUP;
 static int g_frame = 0;
@@ -70,6 +74,20 @@ static u64 g_pend_at = 0;
 static int g_msg_id = -1;
 static int g_saved = 0;
 
+/* 逐分明细查看：0 关  1 比赛中覆盖层  2 赛后清单视图 */
+static int g_detail = 0;
+static int g_detail_page = 0;
+
+/* 拼音姓名编辑 */
+static int g_edit_slot = 0;      /* 正在编辑 names[] 的哪个槽 */
+static char g_edit_name[NAME_MAX];
+static char g_py[16];            /* 当前拼音缓冲（小写字母） */
+static int g_py_len = 0;
+static int g_py_cursor = 0;      /* 字母盘光标 0..25 */
+static int g_cand_page = 0;
+static int g_cand_sel = 0;
+static int g_edit_mode = 0;      /* 0 输拼音  1 选汉字 */
+
 /* 设置页 */
 static int g_row = 0, g_row_top = 0;
 
@@ -80,6 +98,8 @@ static int g_was_conn = 1;
 static int g_fb_w = 1280, g_fb_h = 720;
 
 static u64 now_ms(void) { return svcGetSystemTick() / 19200ULL; }
+
+static void settings_save(void);
 
 static void settings_defaults(void)
 {
@@ -706,9 +726,9 @@ static void row_label(int row, char *buf, int n)
     case R_BESTOF:  snprintf(buf, (size_t)n, "%s", T(STR_BESTOF)); break;
     case R_TARGET:  snprintf(buf, (size_t)n, "%s", T(STR_TARGET)); break;
     case R_HANDI_L: snprintf(buf, (size_t)n, "%s · %s", T(STR_HANDICAP),
-                             ROSTER[S.nameIdx[0]]); break;
+                             player_name(0)); break;
     case R_HANDI_R: snprintf(buf, (size_t)n, "%s · %s", T(STR_HANDICAP),
-                             ROSTER[S.nameIdx[S.mode == MODE_DOUBLE ? 2 : 1]]); break;
+                             player_name(S.mode == MODE_DOUBLE ? 2 : 1)); break;
     case R_NAME_L:  snprintf(buf, (size_t)n, "%s", T(STR_NAME_L)); break;
     case R_NAME_R:  snprintf(buf, (size_t)n, "%s", T(STR_NAME_R)); break;
     case R_NAME_L2: snprintf(buf, (size_t)n, "%s", T(STR_NAME_L2)); break;
@@ -724,6 +744,13 @@ static void row_label(int row, char *buf, int n)
     }
 }
 
+/* 取某槽位的显示名：自定义名字优先，否则回退到预设名册 */
+static const char *player_name(int slot)
+{
+    if (S.names[slot][0]) return S.names[slot];
+    return ROSTER[S.nameIdx[slot] % ROSTER_N];
+}
+
 static void row_value(int row, char *buf, int n)
 {
     switch (row) {
@@ -734,11 +761,11 @@ static void row_value(int row, char *buf, int n)
     case R_TARGET: snprintf(buf, (size_t)n, "%d", S.target); break;
     case R_HANDI_L: snprintf(buf, (size_t)n, T(STR_HANDI_FMT), S.handi[0]); break;
     case R_HANDI_R: snprintf(buf, (size_t)n, T(STR_HANDI_FMT), S.handi[1]); break;
-    case R_NAME_L:  snprintf(buf, (size_t)n, "%s", ROSTER[S.nameIdx[0]]); break;
-    case R_NAME_L2: snprintf(buf, (size_t)n, "%s", ROSTER[S.nameIdx[1]]); break;
+    case R_NAME_L:  snprintf(buf, (size_t)n, "%s", player_name(0)); break;
+    case R_NAME_L2: snprintf(buf, (size_t)n, "%s", player_name(1)); break;
     case R_NAME_R:  snprintf(buf, (size_t)n, "%s",
-                             ROSTER[S.nameIdx[S.mode == MODE_DOUBLE ? 2 : 1]]); break;
-    case R_NAME_R2: snprintf(buf, (size_t)n, "%s", ROSTER[S.nameIdx[3]]); break;
+                             player_name(S.mode == MODE_DOUBLE ? 2 : 1)); break;
+    case R_NAME_R2: snprintf(buf, (size_t)n, "%s", player_name(3)); break;
     case R_THEME:
         snprintf(buf, (size_t)n, "%s", S.theme ? T(STR_LIGHT) : T(STR_DARK));
         break;
@@ -766,6 +793,176 @@ static void row_value(int row, char *buf, int n)
     default:
         buf[0] = 0;
         break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  拼音姓名编辑器                                                      */
+/* ------------------------------------------------------------------ */
+
+#define CAND_PER_PAGE 12
+
+static const char *py_lookup(const char *syl)
+{
+    for (int i = 0; i < PINYIN_SYLS_N; i++)
+        if (strcmp(PINYIN_SYLS[i].syl, syl) == 0)
+            return PINYIN_SYLS[i].chars;
+    return NULL;
+}
+
+/* 从候选字串里取第 idx 个汉字（UTF-8 3 字节）到 out */
+static void cand_at(const char *chars, int idx, char out[4])
+{
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!chars) return;
+    int bytes = (int)strlen(chars);
+    int off = idx * 3;
+    if (off + 2 < bytes) {
+        out[0] = chars[off]; out[1] = chars[off + 1]; out[2] = chars[off + 2];
+    }
+}
+
+static void name_editor_open(int slot)
+{
+    g_edit_slot = slot;
+    strncpy(g_edit_name, S.names[slot], NAME_MAX - 1);
+    g_edit_name[NAME_MAX - 1] = 0;
+    g_py_len = 0; g_py[0] = 0;
+    g_py_cursor = 0;
+    g_cand_page = 0; g_cand_sel = 0;
+    g_edit_mode = 0;
+    g_screen = SCR_NAME;
+    audio_sfx(SFX_NAV);
+}
+
+static void name_editor_done(void)
+{
+    strncpy(S.names[g_edit_slot], g_edit_name, NAME_MAX - 1);
+    S.names[g_edit_slot][NAME_MAX - 1] = 0;
+    settings_save();
+    g_screen = SCR_SETUP;
+    audio_sfx(SFX_SET);
+}
+
+static int utf8_len(const char *s) { return (int)strlen(s) / 3; }
+
+static void draw_name_editor(void)
+{
+    const char *alphabet = "abcdefghijklmnopqrstuvwxyz";
+    const char *cands = g_py_len ? py_lookup(g_py) : NULL;
+    char b[128];
+    int ncand = cands ? (int)strlen(cands) / 3 : 0;
+
+    gfx_clear(TH.bg);
+    gfx_rect(0, 0, W, 92, TH.panel);
+    gfx_rect(0, 92, W, 2, TH.panel2);
+    gfx_text(40, 12, 34, T(STR_NAME_INPUT), TH.text);
+
+    /* 当前名字（大字） */
+    gfx_round(40, 118, W - 80, 96, 18, TH.panel);
+    gfx_text(64, 128, 20, T(STR_NAME_L), TH.muted);
+    gfx_text(64, 156, 44, g_edit_name[0] ? g_edit_name : "_", TH.text);
+
+    /* 拼音缓冲行 */
+    gfx_round(40, 226, W - 80, 62, 14, TH.panel2);
+    gfx_text(64, 236, 20, T(STR_PINYIN), TH.muted);
+    snprintf(b, sizeof(b), "%s|", g_py);
+    gfx_text(220, 234, 30, b, TH.serve);
+
+    if (g_edit_mode == 0) {
+        /* 字母盘 26 键，6 列 */
+        int cols = 6, cw = 150, ch = 62, x0 = 70, y0 = 312;
+        gfx_text(64, 292, 18, T(STR_PY_HINT), TH.muted);
+        for (int i = 0; i < 26; i++) {
+            int cx = x0 + (i % cols) * cw;
+            int cy = y0 + (i / cols) * ch;
+            int sel = (i == g_py_cursor);
+            gfx_round(cx, cy, cw - 12, ch - 8, 10, sel ? TH.p1 : TH.panel);
+            {
+                char one[2] = { alphabet[i], 0 };
+                gfx_text_c(cx + (cw - 12) / 2, cy + 8, 28, one, sel ? TH.bg : TH.text);
+            }
+        }
+    } else {
+        /* 候选字网格 4 列 × 3 行，ZL/ZR 翻页 */
+        int cols = 4, cw = 270, ch = 74, x0 = 80, y0 = 312;
+        int pages = (ncand + CAND_PER_PAGE - 1) / CAND_PER_PAGE;
+        if (pages < 1) pages = 1;
+        if (g_cand_page >= pages) g_cand_page = pages - 1;
+        snprintf(b, sizeof(b), "%d/%d", g_cand_page + 1, pages);
+        gfx_text_r(W - 70, 292, 20, b, TH.muted);
+        if (!ncand) gfx_text(80, 420, 24, T(STR_NO_CAND), TH.serve);
+        for (int k = 0; k < CAND_PER_PAGE; k++) {
+            int ci = g_cand_page * CAND_PER_PAGE + k;
+            if (ci >= ncand) break;
+            int cx = x0 + (k % cols) * cw;
+            int cy = y0 + (k / cols) * ch;
+            int sel = (k == g_cand_sel);
+            gfx_round(cx, cy, cw - 16, ch - 10, 10, sel ? TH.p1 : TH.panel);
+            char one[4]; cand_at(cands, ci, one);
+            gfx_text_c(cx + (cw - 16) / 2, cy + 8, 34, one, sel ? TH.bg : TH.text);
+        }
+    }
+
+    gfx_rect(40, 600, W - 80, 2, TH.panel2);
+    gfx_text_c(W / 2, 622, 18,
+               g_edit_mode == 0 ? T(STR_HINT_PY) : T(STR_HINT_CAND), TH.muted);
+    gfx_text_c(W / 2, 656, 18, T(STR_HINT_PY_DONE), TH.muted);
+}
+
+static void name_editor_update(u64 k, PadState *pad)
+{
+    const char *alphabet = "abcdefghijklmnopqrstuvwxyz";
+    const char *cands = g_py_len ? py_lookup(g_py) : NULL;
+    int ncand = cands ? (int)strlen(cands) / 3 : 0;
+    int d = nav_dir(pad);
+    int a = adj_dir(pad);
+
+    if (g_edit_mode == 0) {
+        /* 字母盘：上下左右移动光标 */
+        if (d) { g_py_cursor += d * 6; if (g_py_cursor < 0) g_py_cursor = 0; if (g_py_cursor > 25) g_py_cursor = 25; audio_sfx(SFX_NAV); }
+        if (a) { g_py_cursor += a; if (g_py_cursor < 0) g_py_cursor = 0; if (g_py_cursor > 25) g_py_cursor = 25; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) {
+            if (g_py_len < 15) { g_py[g_py_len++] = alphabet[g_py_cursor]; g_py[g_py_len] = 0; }
+            audio_sfx(SFX_SET);
+        }
+        if (k & HidNpadButton_B) {
+            if (g_py_len > 0) g_py[--g_py_len] = 0;
+            audio_sfx(SFX_NAV);
+        }
+        if (k & HidNpadButton_X) {
+            g_py_len = 0; g_py[0] = 0;
+            audio_sfx(SFX_NAV);
+        }
+        if (k & HidNpadButton_Y) {
+            if (ncand > 0) { g_edit_mode = 1; g_cand_page = 0; g_cand_sel = 0; }
+            else audio_sfx(SFX_GP);
+        }
+    } else {
+        /* 选字：方向键选候选，A 确认 */
+        if (d) { g_cand_sel += d * 4; if (g_cand_sel < 0) g_cand_sel = 0; if (g_cand_sel >= CAND_PER_PAGE) g_cand_sel = CAND_PER_PAGE - 1; audio_sfx(SFX_NAV); }
+        if (a) { g_cand_sel += a; if (g_cand_sel < 0) g_cand_sel = 0; if (g_cand_sel >= CAND_PER_PAGE) g_cand_sel = CAND_PER_PAGE - 1; audio_sfx(SFX_NAV); }
+        int pages = (ncand + CAND_PER_PAGE - 1) / CAND_PER_PAGE; if (pages < 1) pages = 1;
+        if (k & HidNpadButton_ZL) { g_cand_page--; if (g_cand_page < 0) g_cand_page = pages - 1; g_cand_sel = 0; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_ZR) { g_cand_page++; if (g_cand_page >= pages) g_cand_page = 0; g_cand_sel = 0; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_B) { g_edit_mode = 0; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) {
+            int ci = g_cand_page * CAND_PER_PAGE + g_cand_sel;
+            if (ci < ncand && utf8_len(g_edit_name) < NAME_MAX / 3 - 1) {
+                char one[4]; cand_at(cands, ci, one);
+                strcat(g_edit_name, one);
+                g_py_len = 0; g_py[0] = 0;      /* 选完清空拼音，继续下一个字 */
+                g_edit_mode = 0; g_py_cursor = 0;
+                audio_sfx(SFX_SET);
+            }
+        }
+    }
+
+    if (k & HidNpadButton_Plus) name_editor_done();
+    if (k & HidNpadButton_Minus) {   /* 删掉已选的最后一个字 */
+        int n = utf8_len(g_edit_name);
+        if (n > 0) g_edit_name[(n - 1) * 3] = 0;
+        audio_sfx(SFX_NAV);
     }
 }
 
@@ -907,6 +1104,87 @@ static void draw_stats(const Game *g)
     status_badges();
 }
 
+/* 绘制逐分明细表格（cover=1 时画成半透明覆盖层） */
+static void draw_point_log(const Game *g, int cover, int page, int *pages_out)
+{
+    const int per = 12;
+    int total = g->logLen;
+    int pages = (total + per - 1) / per;
+    if (pages < 1) pages = 1;
+    if (page >= pages) page = pages - 1;
+    if (pages_out) *pages_out = pages;
+
+    int bx = 40, by = 130, bw = W - 80, bh = 470;
+    if (cover) gfx_rect_a(0, 0, W, H, TH.bg, 210);
+    gfx_round(bx, by, bw, bh, 18, TH.panel);
+    gfx_text(bx + 24, by + 16, 26, T(STR_DETAIL), TH.text);
+    char pg[32];
+    snprintf(pg, sizeof(pg), "%d/%d", page + 1, pages);
+    gfx_text_r(bx + bw - 24, by + 18, 20, pg, TH.muted);
+
+    /* 表头 */
+    int c1 = bx + 40, c2 = bx + 300, c3 = bx + 500, c4 = bx + 720, c5 = bx + 940;
+    gfx_text(c1, by + 62, 18, T(STR_COL_NO), TH.muted);
+    gfx_text(c2, by + 62, 18, T(STR_COL_SIDE), TH.muted);
+    gfx_text(c3, by + 62, 18, T(STR_COL_SCORE), TH.muted);
+    gfx_text(c4, by + 62, 18, T(STR_COL_SERVE), TH.muted);
+    gfx_text(c5, by + 62, 18, T(STR_COL_MARK), TH.muted);
+    gfx_rect(bx + 24, by + 88, bw - 48, 2, TH.panel2);
+
+    if (total == 0) {
+        gfx_text_c(W / 2, by + 200, 24, T(STR_DETAIL_EMPTY), TH.muted);
+    }
+    int start = page * per;
+    for (int k = 0; k < per && start + k < total; k++) {
+        const PointLog *p = &g->log[start + k];
+        int yy = by + 100 + k * 30;
+        char b[32];
+        snprintf(b, sizeof(b), "%d·%d", (int)p->game, (int)p->no);
+        gfx_text(c1, yy, 18, b, TH.muted);
+        const char *who = player_name(g->mode == MODE_DOUBLE ? p->team * 2 : p->team);
+        gfx_text(c2, yy, 18, who, p->team == 0 ? TH.p1 : TH.p2);
+        snprintf(b, sizeof(b), "%d:%d", (int)p->s0, (int)p->s1);
+        gfx_text(c3, yy, 18, b, TH.text);
+        gfx_text(c4, yy, 18, p->server == 0 ? T(STR_LEFT) : T(STR_RIGHT), TH.muted);
+        int mid;
+        switch (p->flag) {
+        case 1: mid = STR_M_GP; break;
+        case 2: mid = STR_M_MP; break;
+        case 3: mid = STR_M_DEUCE; break;
+        case 4: mid = STR_M_GEND; break;
+        case 5: mid = STR_M_MEND; break;
+        default: mid = STR_M_NORMAL; break;
+        }
+        gfx_text(c5, yy, 18, T(mid), mid == STR_M_NORMAL ? TH.muted : TH.serve);
+    }
+
+    gfx_text_c(W / 2, by + bh - 28, 18, T(STR_DETAIL_HINT), TH.muted);
+}
+
+/* 设置持久化：names[4] 存成 4 行，纯文本 UTF-8 */
+static void settings_save(void)
+{
+    if (!data_sd_ok()) return;
+    FILE *f = fopen("sdmc:/switch/pingpong/names.txt", "wb");
+    if (!f) return;
+    for (int i = 0; i < 4; i++) fputs(S.names[i], f), fputc('\n', f);
+    fclose(f);
+}
+
+static void settings_load(void)
+{
+    if (!data_sd_ok()) return;
+    FILE *f = fopen("sdmc:/switch/pingpong/names.txt", "rb");
+    if (!f) return;
+    for (int i = 0; i < 4; i++) {
+        if (!fgets(S.names[i], NAME_MAX, f)) break;
+        int len = (int)strlen(S.names[i]);
+        while (len > 0 && (S.names[i][len - 1] == '\n' || S.names[i][len - 1] == '\r'))
+            S.names[i][--len] = 0;
+    }
+    fclose(f);
+}
+
 /* ------------------------------------------------------------------ */
 /*  逻辑：开赛 / 记分 / 播报                                            */
 /* ------------------------------------------------------------------ */
@@ -936,6 +1214,28 @@ static void save_match(void)
              total_points(&G));
 
     g_saved = data_append("时间,模式,局数,分制,让分左,让分右,左方,右方,各局比分,局分,胜者,总得分", row);
+
+    /* 逐分明细写到独立文件 */
+    if (g_saved && G.logLen > 0) {
+        static char detail[24000];
+        int dn = snprintf(detail, sizeof(detail),
+                          "局,本局第几分,得分方,得分后左分,得分后右分,发球方,标记\n");
+        for (int i = 0; i < G.logLen && dn < (int)sizeof(detail) - 80; i++) {
+            const PointLog *p = &G.log[i];
+            const char *who = player_name(G.mode == MODE_DOUBLE ? p->team * 2 : p->team);
+            const char *srv = player_name(G.mode == MODE_DOUBLE ? p->server * 2 : p->server);
+            const char *mark = p->flag == 1 ? "局点" : p->flag == 2 ? "赛点"
+                             : p->flag == 3 ? "平分" : p->flag == 4 ? "局末"
+                             : p->flag == 5 ? "赛末" : "";
+            int k = snprintf(detail + dn, sizeof(detail) - (size_t)dn,
+                             "%d,%d,\"%s\",%d,%d,\"%s\",%s\n",
+                             (int)p->game, (int)p->no, who,
+                             (int)p->s0, (int)p->s1, srv, mark);
+            if (k <= 0) break;
+            dn += k;
+        }
+        data_write_detail(detail);
+    }
     g_msg_id = g_saved ? STR_SAVED : STR_NOSD;
 }
 
@@ -947,10 +1247,10 @@ static void start_match(void)
     G.target = S.target;
     G.handicap[0] = S.handi[0];
     G.handicap[1] = S.handi[1];
-    G.name[0] = ROSTER[S.nameIdx[0] % ROSTER_N];
-    G.name[1] = ROSTER[S.nameIdx[1] % ROSTER_N];
-    G.name[2] = ROSTER[S.nameIdx[2] % ROSTER_N];
-    G.name[3] = ROSTER[S.nameIdx[3] % ROSTER_N];
+    G.name[0] = player_name(0);
+    G.name[1] = player_name(1);
+    G.name[2] = player_name(2);
+    G.name[3] = player_name(3);
 
     game_reset(&G);
 
@@ -1140,11 +1440,20 @@ static void setup_update(u64 k, PadState *pad)
     }
 
     if (k & HidNpadButton_A) {
-        if (rows[g_row] == R_START) {
+        int row = rows[g_row];
+        if (row == R_START) {
             audio_sfx(SFX_SET);
             start_match();
+        } else if (row == R_NAME_L || row == R_NAME_R ||
+                   row == R_NAME_L2 || row == R_NAME_R2) {
+            /* 姓名行：A 进入拼音编辑器编辑自定义名字 */
+            int slot = (row == R_NAME_L) ? 0
+                     : (row == R_NAME_L2) ? 1
+                     : (row == R_NAME_R) ? (S.mode == MODE_DOUBLE ? 2 : 1) : 3;
+            name_editor_open(slot);
+            return;
         } else {
-            row_adjust(rows[g_row], +1);
+            row_adjust(row, +1);
             audio_sfx(SFX_SET);
         }
     }
@@ -1163,7 +1472,17 @@ static void setup_update(u64 k, PadState *pad)
 
 static void play_update(u64 k, PadState *pad)
 {
-    (void)pad;
+    u64 held = padGetButtons(pad);
+    int d = nav_dir(pad);
+
+    /* 明细覆盖层：冻结计分，只翻页/关闭 */
+    if (g_detail == 1) {
+        if (d) { g_detail_page += d; if (g_detail_page < 0) g_detail_page = 0; audio_sfx(SFX_NAV); }
+        if (k & (HidNpadButton_Y | HidNpadButton_B)) {
+            g_detail = 0; audio_sfx(SFX_NAV);
+        }
+        return;
+    }
 
     if (G.phase == PH_SWAP) {
         if (now_ms() - g_swap_at >= 1300) {
@@ -1176,6 +1495,14 @@ static void play_update(u64 k, PadState *pad)
     }
 
     if (G.phase == PH_PLAY) {
+        if (k & HidNpadButton_Y) {
+            g_detail = 1; g_detail_page = 0; audio_sfx(SFX_NAV);
+            return;
+        }
+        /* X+Minus 同时按 = 本局清零（原 Y），防误触 */
+        if ((held & HidNpadButton_X) && (held & HidNpadButton_Minus)) {
+            game_reset_points(&G); audio_sfx(SFX_NAV); return;
+        }
         if (now_ms() - g_last_point > 90) {
             if (k & HidNpadButton_A) try_point(team_left(&G));
             else if (k & HidNpadButton_B) try_point(team_right(&G));
@@ -1195,6 +1522,7 @@ static void play_update(u64 k, PadState *pad)
         }
     } else if (G.phase == PH_MATCH) {
         if (k & HidNpadButton_Y) {
+            g_detail = 0;
             g_screen = SCR_STATS;
             audio_sfx(SFX_NAV);
             return;
@@ -1202,17 +1530,25 @@ static void play_update(u64 k, PadState *pad)
     }
 
     if (k & HidNpadButton_X) do_undo();
-    if ((k & HidNpadButton_Y) && G.phase == PH_PLAY) {
-        game_reset_points(&G);
-        audio_sfx(SFX_NAV);
-    }
     if (k & HidNpadButton_Minus) start_match();
     if (k & HidNpadButton_ZL) audio_sfx(SFX_GP);
     if (k & HidNpadButton_ZR) audio_speak(VC_START);
 }
 
-static void stats_update(u64 k)
+static void stats_update(u64 k, PadState *pad)
 {
+    int d = nav_dir(pad);
+
+    if (g_detail == 2) {
+        if (d) { g_detail_page += d; if (g_detail_page < 0) g_detail_page = 0; audio_sfx(SFX_NAV); }
+        if (k & (HidNpadButton_Y | HidNpadButton_B)) { g_detail = 0; audio_sfx(SFX_NAV); }
+        return;
+    }
+
+    if (k & HidNpadButton_Y) {
+        g_detail = 2; g_detail_page = 0; audio_sfx(SFX_NAV);
+        return;
+    }
     if (k & HidNpadButton_B) {
         g_screen = SCR_SETUP;
         audio_sfx(SFX_NAV);
@@ -1232,6 +1568,8 @@ static void stats_update(u64 k)
 static void touch_tap(int x, int y)
 {
     (void)y;
+
+    if (g_detail == 1 || g_detail == 2) { g_detail = 0; audio_sfx(SFX_NAV); return; }
 
     if (g_screen == SCR_PLAY) {
         if (G.phase == PH_GAME) { do_next_game(); return; }
@@ -1343,14 +1681,30 @@ int main(int argc, char **argv)
     hidInitializeTouchScreen();
     audio_start();
     data_mount();          /* 早挂 sdmc：比赛结束时再挂有时候来不及 */
+    settings_load();       /* 读入自定义姓名 */
 
     while (appletMainLoop()) {
         u32 stride = 0;
         u32 *buf;
-        u64 k;
+        u64 k, held;
 
         padUpdate(&g_pad);
         k = padGetButtonsDown(&g_pad);
+        held = padGetButtons(&g_pad);
+
+        /* ZL+ZR 同时按住 0.3 秒 → 回设置（名字编辑里 ZL/ZR 是翻页，禁用） */
+        if (g_screen != SCR_NAME) {
+            static u64 combo_at = 0;
+            if ((held & HidNpadButton_ZL) && (held & HidNpadButton_ZR)) {
+                if (combo_at == 0) combo_at = now_ms();
+                else if (now_ms() - combo_at >= 300) {
+                    combo_at = 0;
+                    g_detail = 0;
+                    g_screen = SCR_SETUP;
+                    audio_sfx(SFX_NAV);
+                }
+            } else combo_at = 0;
+        }
 
         if (k & HidNpadButton_Plus) break;
 
@@ -1359,9 +1713,10 @@ int main(int argc, char **argv)
             input_recover();
         }
 
-        if (g_screen == SCR_SETUP)      setup_update(k, &g_pad);
+        if      (g_screen == SCR_SETUP) setup_update(k, &g_pad);
         else if (g_screen == SCR_PLAY)  play_update(k, &g_pad);
-        else                            stats_update(k);
+        else if (g_screen == SCR_NAME)  name_editor_update(k, &g_pad);
+        else                            stats_update(k, &g_pad);
 
         touch_poll();
         apply_burnin();
@@ -1372,8 +1727,15 @@ int main(int argc, char **argv)
 
         switch (g_screen) {
         case SCR_SETUP: draw_setup(); break;
-        case SCR_PLAY:  draw_play(&G); break;
-        default:        draw_stats(&G); break;
+        case SCR_PLAY:
+            draw_play(&G);
+            if (g_detail == 1) draw_point_log(&G, 1, g_detail_page, NULL);
+            break;
+        case SCR_NAME:  draw_name_editor(); break;
+        default:
+            if (g_detail == 2) draw_point_log(&G, 0, g_detail_page, NULL);
+            else draw_stats(&G);
+            break;
         }
 
         framebufferEnd(&fb);

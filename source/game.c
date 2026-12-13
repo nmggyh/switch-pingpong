@@ -113,6 +113,8 @@ void game_reset(Game *g)
     g->curve[0].s0 = (short)g->s[0];
     g->curve[0].s1 = (short)g->s[1];
     g->curveLen = 1;
+
+    g->logLen = 0;
 }
 
 static void push_hist(Game *g)
@@ -134,6 +136,7 @@ static void push_hist(Game *g)
     sn->flip = (short)g->flip;
     sn->decidedDone = (short)g->decidedDone;
     sn->curveLen = (short)g->curveLen;
+    sn->logLen = (short)g->logLen;
     sn->srvTeam = (short)g->srvTeam;
     sn->servesLeft = (short)g->servesLeft;
     sn->srvCnt0 = (short)g->srvCnt[0];
@@ -155,6 +158,7 @@ void game_undo(Game *g)
     g->flip = sn->flip;
     g->decidedDone = sn->decidedDone;
     g->curveLen = sn->curveLen;
+    g->logLen = sn->logLen;
     g->srvTeam = sn->srvTeam;
     g->servesLeft = sn->servesLeft;
     g->srvCnt[0] = sn->srvCnt0;
@@ -164,6 +168,23 @@ void game_undo(Game *g)
     if (g->phase == PH_SWAP) g->phase = PH_PLAY;
 }
 
+/* 把这一分写进明细；flag 由调用处按事件给定 */
+static void push_log(Game *g, int team, int no, int s0, int s1, int server, int flag)
+{
+    if (g->logLen >= GAME_MAX_POINTS) {
+        memmove(&g->log[0], &g->log[1], sizeof(PointLog) * (GAME_MAX_POINTS - 1));
+        g->logLen = GAME_MAX_POINTS - 1;
+    }
+    PointLog *p = &g->log[g->logLen++];
+    p->game = (unsigned char)g->gameNo;
+    p->no = (unsigned char)no;
+    p->team = (unsigned char)team;
+    p->s0 = (unsigned char)s0;
+    p->s1 = (unsigned char)s1;
+    p->server = (unsigned char)server;
+    p->flag = (unsigned char)flag;
+}
+
 GameEvent game_add_point(Game *g, int team)
 {
     if (g->phase != PH_PLAY) return EV_NONE;
@@ -171,6 +192,7 @@ GameEvent game_add_point(Game *g, int team)
 
     int gp0 = game_is_game_point(g, 0);
     int gp1 = game_is_game_point(g, 1);
+    int server_before = g->srvTeam;   /* 这一分的发球方（推进前） */
 
     push_hist(g);
 
@@ -184,16 +206,23 @@ GameEvent game_add_point(Game *g, int team)
         g->curveLen++;
     }
 
+    int became_deuce = 0;
     if (!g->deuce && g->s[0] >= g->target - 1 && g->s[1] >= g->target - 1) {
         g->deuce = 1;
         g->deuceFrom = g->played;
+        became_deuce = 1;
     }
 
     /* 发球权先推进：报分要用「下一回合发球方」的比分在前（规则 4.1.1.1） */
     advance_serve(g);
 
+    int ev = EV_POINT;
     int a = g->s[team], b = g->s[1 - team];
+    int no = g->played;
+    int s0 = g->s[0], s1 = g->s[1];
+
     if (a >= g->target && (a - b) >= 2) {
+        int match_end;
         g->games[team]++;
         g->gameWinner = team;
         if (g->gsCount < GAME_MAX_GAMES) {
@@ -201,13 +230,17 @@ GameEvent game_add_point(Game *g, int team)
             g->gs[g->gsCount][1] = g->s[1];
             g->gsCount++;
         }
-        if (g->games[team] >= game_games_needed(g)) {
+        match_end = (g->games[team] >= game_games_needed(g));
+        if (match_end) {
             g->phase = PH_MATCH;
             g->winner = team;
-            return EV_MATCH_END;
+            ev = EV_MATCH_END;
+        } else {
+            g->phase = PH_GAME;
+            ev = EV_GAME_END;
         }
-        g->phase = PH_GAME;
-        return EV_GAME_END;
+        push_log(g, team, no, s0, s1, server_before, match_end ? 5 : 4);
+        return (GameEvent)ev;
     }
 
     /* 决胜局一方先到 5 分换边（只做一次） */
@@ -215,14 +248,20 @@ GameEvent game_add_point(Game *g, int team)
         g->decidedDone = 1;
         g->flip ^= 1;
         g->phase = PH_SWAP;
+        push_log(g, team, no, s0, s1, server_before, became_deuce ? 3 : 0);
         return EV_SWAP_5;
     }
 
     int ngp0 = game_is_game_point(g, 0);
     int ngp1 = game_is_game_point(g, 1);
-    if (ngp0 && !gp0) return game_is_match_point(g, 0) ? EV_MATCH_POINT : EV_GAME_POINT;
-    if (ngp1 && !gp1) return game_is_match_point(g, 1) ? EV_MATCH_POINT : EV_GAME_POINT;
-    return EV_POINT;
+    if (ngp0 && !gp0) {
+        ev = game_is_match_point(g, 0) ? EV_MATCH_POINT : EV_GAME_POINT;
+    } else if (ngp1 && !gp1) {
+        ev = game_is_match_point(g, 1) ? EV_MATCH_POINT : EV_GAME_POINT;
+    }
+    push_log(g, team, no, s0, s1, server_before,
+             became_deuce ? 3 : (ev == EV_MATCH_POINT ? 2 : (ev == EV_GAME_POINT ? 1 : 0)));
+    return (GameEvent)ev;
 }
 
 void game_next_game(Game *g)
@@ -260,6 +299,8 @@ void game_reset_points(Game *g)
 {
     if (g->phase != PH_PLAY) return;
     push_hist(g);
+    /* 抹掉本局已记的明细（撤销时会随 logLen 一起恢复） */
+    while (g->logLen > 0 && g->log[g->logLen - 1].game == g->gameNo) g->logLen--;
     g->s[0] = g->handicap[0];
     g->s[1] = g->handicap[1];
     g->played = 0;
