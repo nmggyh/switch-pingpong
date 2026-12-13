@@ -48,7 +48,7 @@ static const Str g_str[STR_CNT] = {
     /* 37 STR_LANG_EN      */ { "English", "English" },
     /* 38 STR_VOICE        */ { "播报", "Voice" },
     /* 39 STR_V_ALL        */ { "每分", "Every point" },
-    /* 40 STR_V_KEY        */ { "关键分", "Key points" },
+    /* 40 STR_V_KEY        */ { "换发球时报分", "Each serve change" },
     /* 41 STR_V_OFF        */ { "关", "Off" },
     /* 42 STR_CONFIRM      */ { "防误触", "Tap-twice" },
     /* 43 STR_ON           */ { "开", "On" },
@@ -79,7 +79,9 @@ static const Str g_str[STR_CNT] = {
     /* 64 STR_SWAPPED      */ { "已换边", "Swapped" },
     /* 65 STR_GAME_FMT     */ { "第 %d 局", "GAME %d" },
     /* 66 STR_POINTS_FMT   */ { "%d 分制", "%d POINTS" },
-    /* 67 STR_NO_PAD       */ { "手柄未连接", "NO CONTROLLER" }
+    /* 67 STR_NO_PAD       */ { "手柄未连接 · 可用触屏", "NO CONTROLLER · touch works" },
+    /* 68 STR_SERVE_TAG    */ { "发球", "SERVE" },
+    /* 69 STR_SD_ERR       */ { "SD 错误 0x%08X", "SD error 0x%08X" }
 };
 
 static int g_lang = 0;

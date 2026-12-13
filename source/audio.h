@@ -17,7 +17,8 @@ enum {
     SFX_TICK = 6,   /* 局间倒计时滴答 */
     SFX_SWAP = 7,   /* 交换场地 */
     SFX_NAV = 8,    /* 菜单移动 */
-    SFX_SET = 9     /* 菜单确认 */
+    SFX_SET = 9,    /* 菜单确认 */
+    SFX_SERVE = 10  /* 换发球 */
 };
 
 void audio_start(void);

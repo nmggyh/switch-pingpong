@@ -37,6 +37,8 @@ enum {
     STR_GAME_FMT,             /* "第 %d 局" */
     STR_POINTS_FMT,           /* "%d 分制" */
     STR_NO_PAD,
+    STR_SERVE_TAG,            /* "发球" */
+    STR_SD_ERR,               /* "SD 错误 0x%08X" */
     STR_CNT
 };
 

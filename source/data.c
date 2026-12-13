@@ -1,8 +1,13 @@
 /*
  * data.c — SD 卡记录
  *
- * 用 newlib 的 fopen 走 devoptab 写文件；sdmc 需要自己 mount
- * （hbmenu 的挂载只对它自己那个进程有效）。
+ * 坑比较多，这里刻意写得「能容错」：
+ *  · sdmc 需要自己 mount（启动器的挂载只对启动器那个进程有效）；
+ *  · fs 服务有可能已经被别的模块（romfs 之类）初始化过，此时再
+ *    fsInitialize() 会返回「已经初始化」，这不是错误，必须继续；
+ *  · mount 的返回值也不能全信：有的环境里 sdmc 早就可用，只是重复
+ *    mount 报了 EEXIST。所以统一用「能不能 stat 到 sdmc:/」来判定；
+ *  · 写失败时把 Result 存下来，界面上显示成 0x%08X，便于对症下药。
  */
 #include "data.h"
 
@@ -13,21 +18,49 @@
 #include <time.h>
 
 static int g_mounted = 0;
-static const char *CSV_PATH = "sdmc:/switch/pingpong/matches.csv";
+static unsigned g_err = 0;
 
-const char *data_path(void) { return CSV_PATH; }
+static const char *DIR_PATH = "sdmc:/switch/pingpong";
+static char g_path[64] = "sdmc:/switch/pingpong/matches.csv";
+
+const char *data_path(void) { return g_path; }
 int data_sd_ok(void) { return g_mounted; }
+unsigned data_err(void) { return g_err; }
+
+static int fs_ok(const char *p)
+{
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+
+static void make_dirs(void)
+{
+    mkdir("sdmc:/switch", 0777);
+    mkdir(DIR_PATH, 0777);
+
+    /* 极端情况：switch 目录不可写。退到 sdmc:/ 根目录下，别让记录丢掉 */
+    if (!fs_ok(DIR_PATH)) snprintf(g_path, sizeof(g_path), "sdmc:/pingpong_matches.csv");
+    else                  snprintf(g_path, sizeof(g_path), "sdmc:/switch/pingpong/matches.csv");
+}
 
 int data_mount(void)
 {
     if (g_mounted) return 1;
+    g_err = 0;
 
-    if (R_FAILED(fsInitialize())) return 0;
-    if (R_FAILED(fsdevMountSdmc())) return 0;
+    /* 已初始化不算失败 —— 继续往下走就行 */
+    Result rc = fsInitialize();
+    (void)rc;
 
-    mkdir("sdmc:/switch", 0777);
-    mkdir("sdmc:/switch/pingpong", 0777);
+    if (!fs_ok("sdmc:/")) {
+        rc = fsdevMountSdmc();
+        if (R_FAILED(rc) && !fs_ok("sdmc:/")) {
+            g_err = (unsigned)rc;
+            return 0;
+        }
+    }
 
+    make_dirs();
     g_mounted = 1;
     return 1;
 }
@@ -40,14 +73,21 @@ void data_unmount(void)
     g_mounted = 0;
 }
 
+/* 写失败时整条链路重来一次（SD 卡偶尔读得到写不了） */
+static void remount(void)
+{
+    fsdevUnmountDevice("sdmc");
+    g_mounted = 0;
+    data_mount();
+}
+
 int data_timestamp(char *buf, int n)
 {
     u64 ts = 0;
 
-    if (R_SUCCEEDED(timeInitialize())) {
-        timeGetCurrentTime(TimeType_UserSystemClock, &ts);
-        timeExit();
-    }
+    timeInitialize();                 /* 已初始化会返回错误，忽略即可 */
+    if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &ts))) ts = 0;
+
     if (ts == 0) {
         snprintf(buf, (size_t)n, "--");
         return 0;
@@ -61,23 +101,21 @@ int data_timestamp(char *buf, int n)
     return 1;
 }
 
-int data_append(const char *header, const char *row)
+static int write_once(const char *header, const char *row)
 {
-    if (!row) return 0;
-    if (!data_mount()) return 0;
-
     int need_header = 1;
-    FILE *f = fopen(CSV_PATH, "rb");
+    FILE *f = fopen(g_path, "rb");
+
     if (f) {
         if (fgetc(f) != EOF) need_header = 0;
         fclose(f);
     }
 
-    f = fopen(CSV_PATH, "ab");
+    f = fopen(g_path, "ab");
     if (!f) return 0;
 
     if (need_header && header) {
-        fputs("\xEF\xBB\xBF", f);   /* UTF-8 BOM */
+        fputs("\xEF\xBB\xBF", f);   /* UTF-8 BOM，Excel 才不会乱码 */
         fputs(header, f);
         fputs("\r\n", f);
     }
@@ -85,4 +123,18 @@ int data_append(const char *header, const char *row)
     fputs("\r\n", f);
     fclose(f);
     return 1;
+}
+
+int data_append(const char *header, const char *row)
+{
+    if (!row) return 0;
+    if (!data_mount()) return 0;
+
+    if (write_once(header, row)) return 1;
+
+    remount();
+    if (write_once(header, row)) return 1;
+
+    if (g_err == 0) g_err = 0xFFFFFFFFu;   /* 能 stat 却写不进去 */
+    return 0;
 }

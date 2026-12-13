@@ -7,6 +7,9 @@ int  data_mount(void);
 void data_unmount(void);
 int  data_sd_ok(void);
 
+/* 最近一次失败的结果码（0 表示没出错），界面直接显示成 0x%08X */
+unsigned data_err(void);
+
 /* 追加一行；文件为空时先写表头（带 UTF-8 BOM，Excel 直接打开不乱码） */
 int  data_append(const char *header, const char *row);
 

@@ -1,66 +1,116 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Rule tests mirroring the C state machine in source/main.c exactly."""
+"""Rules mirror of source/game.c —— 纯逻辑回归，改 C 之前先在这里验一遍。
+
+覆盖：
+  · 每 2 分换发；10 平（20 平）后每 1 分换发
+  · 双打 A→X→B→Y 轮转，跨局接着轮（ITTF 2.13.4）
+  · 每局首先发球方交替（2.13.6）
+  · 报分先报发球方（4.1.1.1）
+"""
+
+SINGLE, DOUBLE = 0, 1
 
 
 class Game:
-    def __init__(self):
+    def __init__(self, mode=SINGLE, target=11, bestOf=5):
+        self.mode = mode
+        self.target = target
+        self.bestOf = bestOf
         self.s = [0, 0]
         self.games = [0, 0]
-        self.target = 11
-        self.bestOf = 5
         self.gameNo = 1
-        self.startServer = 0
+        self.played = 0
+        self.deuce = 0
+        self.srvTeam = 0
+        self.srvCnt = [0, 0]
+        self.servesLeft = 0
         self.phase = "PLAY"
         self.winner = -1
+        self.gameWinner = -1
         self.hist = []
+        self.start_block(self.first_server())
 
+    # --- serve ------------------------------------------------------
+    def block_len(self):
+        return 1 if self.deuce else 2
 
-def needed(g):
-    return (g.bestOf + 1) // 2
+    def first_server(self):
+        return 1 if ((self.gameNo - 1) & 1) else 0
 
+    def start_block(self, team):
+        self.srvTeam = team & 1
+        self.srvCnt[self.srvTeam] += 1
+        self.servesLeft = self.block_len()
 
-def server(g):
-    total = g.s[0] + g.s[1]
-    base = total // 2 if total < 20 else 10 + (total - 20)
-    return (g.startServer + base) & 1
+    def serving_player(self):
+        n = max(self.srvCnt[self.srvTeam] - 1, 0)
+        if self.mode == DOUBLE:
+            return self.srvTeam * 2 + (n & 1)
+        return self.srvTeam
 
+    def advance_serve(self):
+        self.servesLeft -= 1
+        if self.servesLeft <= 0 or self.deuce:
+            self.start_block(1 - self.srvTeam)
 
-def push(g):
-    g.hist.append((g.s[0], g.s[1], g.games[0], g.games[1], g.phase))
+    # --- score ------------------------------------------------------
+    def needed(self):
+        return (self.bestOf + 1) // 2
 
+    def push(self):
+        self.hist.append((list(self.s), list(self.games), self.phase, self.played,
+                          self.deuce, self.srvTeam, self.servesLeft, list(self.srvCnt)))
 
-def undo(g):
-    if not g.hist:
-        return
-    s0, s1, g0, g1, ph = g.hist.pop()
-    g.s = [s0, s1]
-    g.games = [g0, g1]
-    g.phase = ph
-    g.winner = -1
+    def undo(self):
+        if not self.hist:
+            return
+        s, g, ph, pl, de, st, sl, cnt = self.hist.pop()
+        self.s, self.games, self.phase = list(s), list(g), ph
+        self.played, self.deuce = pl, de
+        self.srvTeam, self.servesLeft, self.srvCnt = st, sl, list(cnt)
+        self.winner = self.gameWinner = -1
 
+    def add(self, team):
+        """返回 (event, 报分顺序里的第一个数, 换发球了吗)"""
+        if self.phase != "PLAY":
+            return None
+        before = self.srvTeam
+        self.push()
+        self.s[team] += 1
+        self.played += 1
 
-def add(g, p):
-    if g.phase != "PLAY":
-        return
-    push(g)
-    g.s[p] += 1
-    a, b = g.s[p], g.s[1 - p]
-    if a >= g.target and (a - b) >= 2:
-        g.games[p] += 1
-        g.winner = p
-        g.phase = "MATCH" if g.games[p] >= needed(g) else "GAME"
+        if not self.deuce and self.s[0] >= self.target - 1 and self.s[1] >= self.target - 1:
+            self.deuce = 1
 
+        self.advance_serve()
 
-def next_game(g):
-    if g.phase != "GAME":
-        return
-    g.s = [0, 0]
-    g.gameNo += 1
-    g.startServer ^= 1
-    g.phase = "PLAY"
-    g.winner = -1
-    g.hist = []
+        a, b = self.s[team], self.s[1 - team]
+        changed = before != self.srvTeam
+        first = self.s[self.srvTeam]          # 规则 4.1.1.1：发球方比分在前
+
+        if a >= self.target and (a - b) >= 2:
+            self.games[team] += 1
+            self.gameWinner = team
+            if self.games[team] >= self.needed():
+                self.phase = "MATCH"
+                self.winner = team
+                return ("MATCH_END", first, changed)
+            self.phase = "GAME"
+            return ("GAME_END", first, changed)
+        return ("POINT", first, changed)
+
+    def next_game(self):
+        if self.phase != "GAME":
+            return
+        self.s = [0, 0]
+        self.played = 0
+        self.deuce = 0
+        self.gameNo = min(self.gameNo + 1, self.bestOf)
+        self.start_block(self.first_server())
+        self.phase = "PLAY"
+        self.gameWinner = -1
+        self.hist = []
 
 
 def check(name, cond):
@@ -69,76 +119,106 @@ def check(name, cond):
         raise SystemExit(1)
 
 
-# --- serve rotation, 2 serves each before deuce ---
+# --- 单打：每 2 分换发 ------------------------------------------------
 g = Game()
-exp = [0, 0, 1, 1, 0, 0, 1, 1]
-got = []
+seq = []
 for i in range(8):
-    got.append(server(g))
-    g.s[i % 2] += 1  # dummy points to advance total
-check("serve alternates every 2 before deuce", got == exp)
+    seq.append(g.serving_player())
+    g.add(i % 2)
+check("单打 2 分一换: 0,0,1,1,0,0,1,1", seq == [0, 0, 1, 1, 0, 0, 1, 1])
 
-# --- at 10-10 serve alternates every point, back to starter ---
+# --- 10 平后每 1 分换发 ------------------------------------------------
 g = Game()
-for sc, exp_srv in [([10, 10], 0), ([11, 10], 1), ([11, 11], 0), ([12, 11], 1)]:
-    g.s = list(sc)
-    check("deuce serve at %s -> %d" % (sc, exp_srv), server(g) == exp_srv)
+for i in range(20):                       # 打到 10-10
+    g.add(i % 2)
+check("到 10-10 触发平分", g.deuce == 1 and g.s == [10, 10])
+seq = []
+for k in range(5):                        # 10-10 → 11-10 → 11-11 → 12-11 → 12-12 → 13-12
+    seq.append(g.serving_player())
+    g.add(k % 2)
+# 20 分那一球是右队发的，所以 10-10 之后先由左队发，之后每分一换
+check("平分后每 1 分换发", seq == [0, 1, 0, 1, 0], )
 
-# --- 11-9 wins a game (diff 2) ---
+# --- 双打：A(0) → X(2) → B(1) → Y(3) ---------------------------------
+g = Game(mode=DOUBLE)
+seq = []
+for i in range(8):
+    seq.append(g.serving_player())
+    g.add(i % 2)
+check("双打 A→X→B→Y，每人连发 2 分", seq == [0, 0, 2, 2, 1, 1, 3, 3])
+
+# --- 下一局先发球方是上一局先接发球方，且队内轮转接着走 --------------
+g = Game(mode=DOUBLE)
+for _ in range(11):                       # 11-0 拿下第一局
+    g.add(0)
+check("第一局结束", g.phase == "GAME")
+g.next_game()
+
+check("第二局由右队先发（2.13.6）", g.srvTeam == 1)
+check("第二局发球员是 Y(3)", g.serving_player() == 3)
+seq = []
+for i in range(4):
+    seq.append(g.serving_player())
+    g.add(i % 2)
+# 队内两人交替接着上一局走：Y → B → X → A
+check("第二局 Y 连发 2 分，然后 B 2 分", seq == [3, 3, 1, 1])
+
+# --- 报分顺序：发球方比分在前（4.1.1.1）-----------------------------
+g = Game()
+ok = True
+for i in range(21):
+    ev = g.add(i % 2)
+    if ev and ev[1] != g.s[g.srvTeam]:
+        ok = False
+check("每一分报出的第一个数都是发球方的分", ok)
+
+g = Game()
+g.add(1)
+g.add(1)                                  # 0-2，换发
+check("0-2 之后发球方变右队", g.srvTeam == 1)
+ev = g.add(0)                             # 1-2，仍是右队发
+check("1-2 报分先报右队的 2", ev[1] == 2)
+
+# --- 11-9 / 12-10 ------------------------------------------------------
 g = Game()
 g.s = [10, 9]
-add(g, 0)
-check("11-9 wins game", g.s == [11, 9] and g.phase == "GAME" and g.games[0] == 1)
+g.add(0)
+check("11-9 结束本局", g.phase == "GAME" and g.games[0] == 1)
 
-# --- 11-10 does NOT win, 12-10 does ---
 g = Game()
 g.s = [10, 10]
-add(g, 0)
-check("11-10 not over", g.s == [11, 10] and g.phase == "PLAY")
-add(g, 0)
-check("12-10 wins", g.s == [12, 10] and g.phase == "GAME")
+g.add(0)
+check("11-10 不结束", g.phase == "PLAY")
+g.add(0)
+check("12-10 结束", g.phase == "GAME")
 
-# --- 11-0 wins ---
-g = Game()
-for _ in range(11):
-    add(g, 0)
-check("11-0 wins game", g.games[0] == 1 and g.phase == "GAME")
-
-# --- best of 5 requires 3 games ---
-g = Game()
-for game_i in range(3):
-    g.phase = "PLAY"
-    g.s = [0, 0]
+# --- 五局三胜 ---------------------------------------------------------
+g = Game(bestOf=5)
+for _ in range(3):
     for _ in range(11):
-        add(g, 0)
-    if g.phase == "GAME":
-        next_game(g)
-check("best of 5 -> match after 3 games", g.phase == "MATCH" and g.games[0] == 3)
+        g.add(0)
+    g.next_game()
+check("五局三胜 3-0 收场", g.phase == "MATCH" and g.games[0] == 3)
 
-# --- undo reverts a game-winning point ---
-g = Game()
-g.s = [10, 8]
-add(g, 0)            # 11-8 -> game
-check("game ended", g.phase == "GAME" and g.games[0] == 1)
-undo(g)
-check("undo reverts game win", g.phase == "PLAY" and g.s == [10, 8] and g.games[0] == 0)
+# --- 21 分制 20 平 ----------------------------------------------------
+g = Game(target=21)
+for i in range(40):
+    g.add(i % 2)
+check("21 分制 20-20 平分", g.deuce == 1 and g.s == [20, 20])
+seq = []
+for k in range(4):                        # 20-20 → 21-20 → 21-21 → 22-21 → 22-22
+    seq.append(g.serving_player())
+    g.add(k % 2)
+check("20 平后每 1 分换发", seq == [0, 1, 0, 1])
 
-# --- next_game alternates starting server, resets score ---
+# --- 撤销能回到上一分的发球 -------------------------------------------
 g = Game()
-g.phase = "GAME"
-g.s = [11, 5]
-g.gameNo = 1
-g.startServer = 0
-next_game(g)
-check("next game resets and flips server",
-      g.s == [0, 0] and g.gameNo == 2 and g.startServer == 1 and g.phase == "PLAY")
-
-# --- best of selector only before match starts ---
-g = Game()
-g.bestOf = 5
-g.bestOf = 5
-# emulate cycle_best_of(+1)
-g.bestOf = 7
-check("bestOf can be 7", g.bestOf == 7)
+g.add(0)
+g.add(0)
+g.add(0)
+before = (g.srvTeam, g.servesLeft, g.s[:])
+g.add(0)
+g.undo()
+check("撤销后发球状态一起回滚", (g.srvTeam, g.servesLeft, g.s) == before)
 
 print("\nALL RULE TESTS PASSED")

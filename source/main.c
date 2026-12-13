@@ -191,10 +191,15 @@ static void vib_tick(void)
 /* ------------------------------------------------------------------ */
 
 /* configure 8 个 player，并把 No1..No8 + Handheld 全挂到同一个 PadState。
-   拔出手柄（变成两个单只 Joy-Con）、插回、接 Pro 手柄都能继续读。 */
+   拔出手柄（变成两个单只 Joy-Con）、插回、接 Pro 手柄都能继续读。
+   样式集多带上 SystemExt / GC：第三方手柄和某些固件会走这两条。 */
+#define PAD_STYLES (HidNpadStyleSet_NpadStandard | \
+                    HidNpadStyleTag_NpadSystemExt | \
+                    HidNpadStyleTag_NpadGc)
+
 static void input_init(void)
 {
-    padConfigureInput(8, HidNpadStyleSet_NpadStandard);
+    padConfigureInput(8, PAD_STYLES);
     padInitializeAny(&g_pad);
 }
 
@@ -239,12 +244,26 @@ static int adj_dir(PadState *pad)
 
 static void input_recover(void)
 {
+    static u64 next_try = 0;
     int conn = padIsConnected(&g_pad) ? 1 : 0;
+
     if (conn != g_was_conn) {
         g_was_conn = conn;
         if (conn) {
             input_init();
             vib_init();
+        } else {
+            next_try = 0;
+        }
+    }
+
+    /* 一直没连接：每 2 秒重新登记一次支持的样式和 ID。
+       手柄拔出、重新配对、换 Pro 手柄都会在这个循环里自愈，不用重启程序。 */
+    if (!conn) {
+        u64 now = now_ms();
+        if (now >= next_try) {
+            next_try = now + 2000;
+            input_init();
         }
     }
 }
@@ -292,15 +311,32 @@ static void chip(int x, int y, const char *s, int size, u32 fg, u32 bg)
     gfx_text(x + padx, y + pady - size / 8, size, s, fg);
 }
 
+/* 三角形：dir<0 尖端朝左，dir>0 尖端朝右（用竖条拼，缩放后依然锐利） */
+static void tri(int x, int y, int w, int h, int dir, u32 c)
+{
+    for (int i = 0; i < w; i++) {
+        int sh = (dir < 0) ? (h * (i + 1)) / w : (h * (w - i)) / w;
+        if (sh < 1) sh = 1;
+        gfx_rect(x + i, y + (h - sh) / 2, 1, sh, c);
+    }
+}
+
 static void status_badges(void)
 {
+    char b[96];
+    int x = 40;
+
     if (audio_stage() != 1) {
-        char b[80];
         snprintf(b, sizeof(b), "audio 0x%08X st %d", audio_err(), audio_stage());
-        gfx_text(40, 690, 16, b, TH.serve);
+        gfx_text(x, 690, 16, b, TH.serve);
+        x += 300;
+    }
+    if (!data_sd_ok()) {
+        snprintf(b, sizeof(b), T(STR_SD_ERR), data_err());
+        gfx_text(x, 690, 16, b, TH.serve);
     }
     if (!padIsConnected(&g_pad)) {
-        gfx_text_r(W - 40, 690, 18, T(STR_NO_PAD), TH.serve);
+        gfx_text_r(W - 40, 688, 17, T(STR_NO_PAD), TH.serve);
     }
 }
 
@@ -354,12 +390,22 @@ static void panel_names(const Game *g, int team, int x, int y, int size)
 static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int serving)
 {
     u32 accent = (team == 0) ? TH.p1 : TH.p2;
+    int in = serving ? 3 : 0;          /* 发球方：整块描一圈高亮边 */
 
     gfx_round_a(x + 4, y + 6, w, h, 20, TH.shadow, S.theme ? 40 : 90);
-    gfx_round(x, y, w, h, 20, TH.panel);
-    gfx_round(x, y, w, 8, 4, accent);
+    if (serving) gfx_round(x, y, w, h, 23, TH.serve);
+    gfx_round(x + in, y + in, w - in * 2, h - in * 2, 20 - in, TH.panel);
+    gfx_round(x + in, y + in, w - in * 2, 8, 4, accent);
 
     panel_names(g, team, x + 28, y + 24, 26);
+
+    /* 发球方右上角挂一个「发球」牌子，扫一眼就知道谁发 */
+    if (serving) {
+        const char *tag = T(STR_SERVE_TAG);
+        int tw = gfx_text_w(18, tag) + 30;
+        gfx_round(x + w - tw - 24, y + 18, tw, 34, 17, TH.serve);
+        gfx_text(x + w - tw - 24 + 15, y + 24, 18, tag, TH.bg);
+    }
 
     int dw = 116, dh = 192, gap = 24;
     int total = 2 * dw + gap;
@@ -394,30 +440,49 @@ static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int 
         int cy = y + h - 34;
         gfx_round(cx3, cy, 14, 14, 7, (k < g->games[team]) ? accent : TH.panel2);
     }
-
-    if (serving) gfx_round(x + 26, y + h - 12, w - 52, 6, 3, TH.serve);
 }
 
+/* 发球条：谁发、发哪边、本轮还剩几个发球，一眼看全 */
 static void draw_serve_bar(const Game *g)
 {
-    int srv, team, pw, px;
+    int srv, team, pw, px, left, n, i;
+    int bar_y = 476, bh = 70, cy;
     char b[128];
 
     if (g->phase != PH_PLAY) return;
 
     srv = game_serving_player(g);
-    team = game_team_of_player(srv);
+    team = game_serving_team(g);
+    left = (team == game_left_team(g));
     snprintf(b, sizeof(b), T(STR_SERVE_FMT), g->name[srv]);
 
-    pw = gfx_text_w(26, b) + 150;
+    pw = gfx_text_w(26, b) + 220;
+    if (pw > 760) pw = 760;
     px = (W - pw) / 2;
+    cy = bar_y + bh / 2;
 
-    gfx_round(px, 500, pw, 56, 28, TH.panel);
-    gfx_round(px + 30, 520, 16, 16, 8, TH.serve);
-    gfx_text(px + 62, 512, 26, b, TH.serve);
+    gfx_round_a(px + 4, bar_y + 8, pw, bh, 35, TH.shadow, 70);
+    gfx_round(px, bar_y, pw, bh, 35, TH.serve);
+    gfx_round(px + 3, bar_y + 3, pw - 6, bh - 6, 32, TH.panel);
 
-    if (g->mode == MODE_DOUBLE)
-        gfx_text_r(px + pw - 30, 516, 18, team == 0 ? T(STR_LEFT) : T(STR_RIGHT), TH.muted);
+    gfx_text_c(W / 2, bar_y + 21, 26, b, TH.serve);
+
+    /* 箭头指向发球的那一侧 */
+    if (left) tri(px + 34, cy - 11, 18, 22, -1, TH.serve);
+    else      tri(px + pw - 52, cy - 11, 18, 22, 1, TH.serve);
+
+    /* 本轮还剩几个发球：● 表示还没用掉 */
+    n = game_serve_block(g);
+    if (n > 2) n = 2;
+    if (n < 1) n = 1;
+    {
+        int left_used = game_serve_left(g);
+        int dx = left ? (px + pw - 40 - n * 20) : (px + 40);
+        for (i = 0; i < n; i++) {
+            u32 c = (i < left_used) ? TH.serve : TH.panel2;
+            gfx_round(dx + i * 20, cy - 7, 14, 14, 7, c);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -901,31 +966,54 @@ static void start_match(void)
     audio_speak(VC_START);
 }
 
-static void announce(GameEvent ev, int team)
+/* ITTF 4.1.1.1：报分时先报「下一回合即将发球一方」的得分，再报对方 */
+static void speak_score(void)
 {
+    int st = game_serving_team(&G);
+    audio_speak_score(G.s[st], G.s[1 - st]);
+}
+
+/* ITTF 4.1.1.2：交换发球员时，报完比分后报出下一回合发球员 */
+static void speak_serve_side(void)
+{
+    audio_speak(game_serving_team(&G) == 0 ? VC_L_SERVE : VC_R_SERVE);
+}
+
+static void announce(GameEvent ev, int team, int serve_changed)
+{
+    int quiet = (S.voiceMode == 2);
+
     switch (ev) {
     case EV_POINT:
         audio_sfx(team == 0 ? SFX_L : SFX_R);
         vib_pulse(0.45f, 130);
-        if (S.voiceMode == 0 && !audio_busy())
-            audio_speak_score(G.s[0], G.s[1]);
+        if (serve_changed) audio_sfx(SFX_SERVE);
+        /* 每分模式：逐分报；换发球模式：只在这两分交接时报（等价于每 2 分一次） */
+        if (!quiet && (S.voiceMode == 0 || serve_changed)) {
+            speak_score();
+            if (serve_changed) speak_serve_side();
+        }
         break;
 
     case EV_GAME_POINT:
         audio_sfx(SFX_GP);
         vib_pulse(0.55f, 200);
-        if (S.voiceMode != 2) {
-            audio_speak_score(G.s[0], G.s[1]);
+        if (serve_changed) audio_sfx(SFX_SERVE);
+        if (!quiet) {
+            speak_score();
             audio_speak(team == 0 ? VC_L_GP : VC_R_GP);
+            if (serve_changed) speak_serve_side();
         }
         break;
 
     case EV_MATCH_POINT:
         audio_sfx(SFX_MP);
         vib_pulse(0.6f, 260);
-        if (S.voiceMode != 2) {
-            audio_speak_score(G.s[0], G.s[1]);
+        if (serve_changed) audio_sfx(SFX_SERVE);
+        if (!quiet) {
+            speak_score();
             audio_speak(team == 0 ? VC_L_MP : VC_R_MP);
+            if (serve_changed) speak_serve_side();
         }
         break;
 
@@ -933,13 +1021,17 @@ static void announce(GameEvent ev, int team)
         int gi;
         audio_sfx(SFX_GAME);
         vib_pulse(0.7f, 420);
-        if (S.voiceMode != 2) {
+        if (!quiet) {
             gi = G.gameNo - 1;
             if (gi < 0) gi = 0;
             if (gi > 6) gi = 6;
             audio_clear();
             audio_speak(VC_G1 + gi);
-            audio_speak_score(G.s[0], G.s[1]);
+            /* 规则 4.1.1.3：局末先报胜方，再报胜方得分、负方得分 */
+            if (G.gameWinner >= 0) {
+                audio_speak(G.gameWinner == 0 ? VC_L_WIN : VC_R_WIN);
+                audio_speak_score(G.s[G.gameWinner], G.s[1 - G.gameWinner]);
+            }
         }
         break;
     }
@@ -969,12 +1061,14 @@ static void announce(GameEvent ev, int team)
 static void commit_point(int team)
 {
     GameEvent ev;
+    int before;
 
     g_last_point = now_ms();
     g_pend_team = -1;
 
+    before = game_serving_team(&G);
     ev = game_add_point(&G, team);
-    announce(ev, team);
+    announce(ev, team, before != game_serving_team(&G));
 
     if (G.phase == PH_GAME) {
         g_break_at = now_ms();
@@ -1248,6 +1342,7 @@ int main(int argc, char **argv)
     vib_init();
     hidInitializeTouchScreen();
     audio_start();
+    data_mount();          /* 早挂 sdmc：比赛结束时再挂有时候来不及 */
 
     while (appletMainLoop()) {
         u32 stride = 0;

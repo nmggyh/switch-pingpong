@@ -38,6 +38,8 @@ typedef struct {
     short played;
     short deuce, deuceFrom;
     short flip, decidedDone, curveLen;
+    short srvTeam, servesLeft;
+    short srvCnt0, srvCnt1;
     unsigned char g0, g1, phase;
 } GameSnap;
 
@@ -60,7 +62,13 @@ typedef struct {
     int played;              /* 本局已打出的分（不含让分） */
     int deuce;
     int deuceFrom;
-    int serveStart;          /* 本局首个发球位在发球序列里的下标 */
+
+    /* 发球：ITTF 2.13 —— 每 2 分发球权交换；10 平后每 1 分交换。
+     * srvCnt[] 是「该队本届比赛已开始的发球轮数」，跨局累计，
+     * 双打靠它决定这一轮由队里哪位发（A→B 轮转，规则 2.13.4）。 */
+    int srvTeam;             /* 当前发球方 0/1 */
+    int srvCnt[2];
+    int servesLeft;          /* 本轮还剩几个发球 */
 
     int phase;
     int gameWinner;
@@ -91,5 +99,8 @@ int game_is_match_point(const Game *g, int team);
 int game_deciding(const Game *g);
 int game_serving_player(const Game *g);         /* 0..3 */
 int game_serving_team(const Game *g);
+int game_serve_left(const Game *g);             /* 本轮还剩几个发球 */
+int game_serve_block(const Game *g);            /* 本轮的球数：2，平分为 1 */
+int game_first_server(const Game *g);           /* 本局首先发球的一方 */
 int game_left_team(const Game *g);              /* 当前显示在左边的一方 */
 int game_team_of_player(int player);

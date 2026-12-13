@@ -1,12 +1,15 @@
 /*
  * game.c — 规则引擎实现
  *
- * 规则来源（ITTF 现行）：
- *  · 11 分制：先到 11 且净胜 2 分；10 平后每 1 分换发
- *  · 21 分制（老规则）：先到 21 且净胜 2 分；20 平后每 1 分换发
- *  · 每 2 分换发球（双打同样 2 分一换，发球人在本队两人之间轮转）
- *  · 双打发球顺序：A → X → B → Y（A/B 一队，X/Y 一队）
- *  · 每局结束交换场地；决胜局一方先到 5 分交换场地
+ * 规则来源（ITTF 现行手册）：
+ *  · 2.11/2.13 11 分制：先到 11 且净胜 2 分；10 平后每 1 分换发
+ *  · 21 分制（老规则，本程序可选）：先到 21 且净胜 2 分；20 平后每 1 分换发
+ *  · 2.13.3 每 2 分换发球
+ *  · 2.13.4/2.13.5 双打：A→X→B→Y 依次发，每人 2 分，接发球方随之轮换
+ *  · 2.13.6 一局先发球的一方，下一局先接发球
+ *  · 2.13.7 决胜局一方先到 5 分交换方位
+ *  · 4.1.1.1 报分：先报「下一回合即将发球一方」的得分，再报对方
+ *  · 4.1.1.2 开局和交换发球员时，报完比分后报出下一回合发球员
  */
 #include "game.h"
 
@@ -20,24 +23,46 @@ int game_left_team(const Game *g) { return g->flip ? 1 : 0; }
 
 int game_deciding(const Game *g) { return g->gameNo >= g->bestOf; }
 
-/* 已经完成的发球「组」数：正常每 2 分一组，平分后每 1 分一组 */
-static int serve_blocks(const Game *g)
+/* 一轮发几个球：平分（10 平 / 20 平）后每 1 分换发 */
+int game_serve_block(const Game *g) { return g->deuce ? 1 : 2; }
+
+int game_serve_left(const Game *g) { return g->servesLeft; }
+
+/* 一局里首先发球的一方：每局交替（规则 2.13.6，上局先发球的下局先接发球） */
+int game_first_server(const Game *g)
 {
-    if (g->deuce) return g->deuceFrom / 2 + (g->played - g->deuceFrom);
-    return g->played / 2;
+    return ((g->gameNo - 1) & 1) ? 1 : 0;
+}
+
+static void start_serve_block(Game *g, int team)
+{
+    g->srvTeam = team & 1;
+    g->srvCnt[g->srvTeam]++;          /* 跨局累计，双打靠它轮换队内两人 */
+    g->servesLeft = game_serve_block(g);
 }
 
 int game_serving_player(const Game *g)
 {
-    /* 双打顺序 A(0) → X(2) → B(1) → Y(3)；单打就是 0 → 1 */
-    static const int order4[4] = { 0, 2, 1, 3 };
-    int n = (g->mode == MODE_DOUBLE) ? 4 : 2;
-    int idx = (g->serveStart + serve_blocks(g)) % n;
-    if (idx < 0) idx += n;
-    return (g->mode == MODE_DOUBLE) ? order4[idx] : idx;
+    int n = g->srvCnt[g->srvTeam] - 1;   /* 该队第几次发球（0 起） */
+    if (n < 0) n = 0;
+
+    if (g->mode == MODE_DOUBLE)
+        return g->srvTeam * 2 + (n & 1);   /* 队内两人交替：第一轮甲、第二轮乙 */
+
+    return g->srvTeam;
 }
 
-int game_serving_team(const Game *g) { return game_team_of_player(game_serving_player(g)); }
+int game_serving_team(const Game *g) { return g->srvTeam; }
+
+/* 这一分打完后推进发球权 */
+static void advance_serve(Game *g)
+{
+    g->servesLeft--;
+
+    /* 平分后每分一换；平分那一刻即使本轮还有剩球也立刻交接 */
+    if (g->servesLeft <= 0 || g->deuce)
+        start_serve_block(g, 1 - g->srvTeam);
+}
 
 int game_is_game_point(const Game *g, int team)
 {
@@ -70,7 +95,10 @@ void game_reset(Game *g)
     g->played = 0;
     g->deuce = 0;
     g->deuceFrom = 0;
-    g->serveStart = 0;
+    g->srvCnt[0] = g->srvCnt[1] = 0;
+    g->srvTeam = 0;
+    g->servesLeft = 0;
+    start_serve_block(g, game_first_server(g));
     g->phase = PH_PLAY;
     g->gameWinner = -1;
     g->winner = -1;
@@ -106,6 +134,10 @@ static void push_hist(Game *g)
     sn->flip = (short)g->flip;
     sn->decidedDone = (short)g->decidedDone;
     sn->curveLen = (short)g->curveLen;
+    sn->srvTeam = (short)g->srvTeam;
+    sn->servesLeft = (short)g->servesLeft;
+    sn->srvCnt0 = (short)g->srvCnt[0];
+    sn->srvCnt1 = (short)g->srvCnt[1];
 }
 
 void game_undo(Game *g)
@@ -123,6 +155,10 @@ void game_undo(Game *g)
     g->flip = sn->flip;
     g->decidedDone = sn->decidedDone;
     g->curveLen = sn->curveLen;
+    g->srvTeam = sn->srvTeam;
+    g->servesLeft = sn->servesLeft;
+    g->srvCnt[0] = sn->srvCnt0;
+    g->srvCnt[1] = sn->srvCnt1;
     g->winner = -1;
     g->gameWinner = -1;
     if (g->phase == PH_SWAP) g->phase = PH_PLAY;
@@ -152,6 +188,9 @@ GameEvent game_add_point(Game *g, int team)
         g->deuce = 1;
         g->deuceFrom = g->played;
     }
+
+    /* 发球权先推进：报分要用「下一回合发球方」的比分在前（规则 4.1.1.1） */
+    advance_serve(g);
 
     int a = g->s[team], b = g->s[1 - team];
     if (a >= g->target && (a - b) >= 2) {
@@ -197,8 +236,8 @@ void game_next_game(Game *g)
     g->deuceFrom = 0;
     g->gameNo++;
     if (g->gameNo > g->bestOf) g->gameNo = g->bestOf;
-    g->serveStart = (g->serveStart + 1) % ((g->mode == MODE_DOUBLE) ? 4 : 2);
     g->flip ^= 1;                 /* 每局结束换边 */
+    start_serve_block(g, game_first_server(g));   /* 每局首先发球方交替 */
     g->decidedDone = 0;
     g->gameWinner = -1;
     g->histLen = 0;
@@ -226,4 +265,5 @@ void game_reset_points(Game *g)
     g->played = 0;
     g->deuce = 0;
     g->deuceFrom = 0;
+    start_serve_block(g, game_first_server(g));   /* 本局重来，发球也回到开局 */
 }

@@ -22,11 +22,13 @@
 #define ABUF_BYTES    (ABUF_SAMPLES * 4)
 
 #define QSIZE 64                     /* 必须是 2 的幂 */
+#define SQSIZE 8                     /* 音效队列，得分叮 + 换发球提示可能连着来 */
 
 static s16 g_abuf[ABUF_SAMPLES * 2] __attribute__((aligned(0x1000)));
 static AudioOutBuffer g_aob;
 
-static volatile int g_sfx_req = SFX_NONE;
+static volatile int g_sfxq[SQSIZE];
+static volatile int g_sfx_head = 0, g_sfx_tail = 0;
 static volatile int g_audio_ok = 0;
 static volatile int g_audio_run = 1;
 static volatile int g_audio_stage = 0;
@@ -58,7 +60,7 @@ void audio_speak(int clip)
 void audio_clear(void)
 {
     g_vq_tail = g_vq_head;
-    g_sfx_req = SFX_NONE;
+    g_sfx_tail = g_sfx_head;
 }
 
 int audio_busy(void) { return g_vq_tail != g_vq_head; }
@@ -185,6 +187,12 @@ static int synth_sfx(int id)
     case SFX_SET:
         add_tone(&pos, 1400.0f, 0.05f, 0.14f);
         break;
+    case SFX_SERVE:
+        /* 换发球：两声轻快的「叩·叩」，和得分的音高区分开 */
+        add_tone(&pos, 660.0f, 0.045f, 0.13f);
+        pos += gap;
+        add_tone(&pos, 880.0f, 0.055f, 0.13f);
+        break;
     default:
         return 0;
     }
@@ -268,29 +276,27 @@ static void audio_thread(void *arg)
     g_audio_stage = 1;
 
     while (g_audio_run) {
-        int did = 0;
+        /* 音效优先：得分/换发球要立刻响，不能等语音念完 */
+        if (g_sfx_tail != g_sfx_head) {
+            int id = g_sfxq[g_sfx_tail];
+            g_sfx_tail = (g_sfx_tail + 1) & (SQSIZE - 1);
 
-        while (g_vq_tail != g_vq_head) {
+            memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
+            int n = synth_sfx(id);
+            if (n > 0) audio_send(n);
+            continue;
+        }
+
+        if (g_vq_tail != g_vq_head) {
             int id = g_vq[g_vq_tail];
             g_vq_tail = (g_vq_tail + 1) & (QSIZE - 1);
 
             memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
             int n = voice_to_buf(id);
-            if (n > 0) {
-                audio_send(n);
-                did = 1;
-            }
-        }
-
-        if (did) { svcSleepThread(12000000ULL); continue; }
-
-        int id = g_sfx_req;
-        if (id != SFX_NONE) {
-            g_sfx_req = SFX_NONE;
-            memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
-            int n = synth_sfx(id);
             if (n > 0) audio_send(n);
+            continue;
         }
+
         svcSleepThread(1000000ULL);
     }
 
@@ -299,7 +305,14 @@ static void audio_thread(void *arg)
     g_audio_ok = 0;
 }
 
-void audio_sfx(int id) { g_sfx_req = id; }
+void audio_sfx(int id)
+{
+    if (id < 0) return;
+    int nxt = (g_sfx_head + 1) & (SQSIZE - 1);
+    if (nxt == g_sfx_tail) return;
+    g_sfxq[g_sfx_head] = id;
+    g_sfx_head = nxt;
+}
 
 void audio_start(void)
 {
