@@ -15,6 +15,7 @@ VOICE = "zh-CN-XiaoxiaoNeural"
 RATE = 16000
 OUT_DIR = "assets/romfs/voice"
 HEADER = "source/voice_data.h"
+IDS_HEADER = "source/voice_ids.h"
 
 # (枚举名, 播报文本) —— 顺序即 C 端 SFX/语音索引
 CLIPS = [
@@ -33,6 +34,23 @@ CLIPS = [
     ("V_L_MP", "左方赛点"),
     ("V_R_MP", "右方赛点"),
     ("V_START", "比赛开始"),
+    # 比分播报素材：数字 + 连接词，运行时按分数拼接
+    ("V_D0", "零"),
+    ("V_D1", "一"),
+    ("V_D2", "二"),
+    ("V_D3", "三"),
+    ("V_D4", "四"),
+    ("V_D5", "五"),
+    ("V_D6", "六"),
+    ("V_D7", "七"),
+    ("V_D8", "八"),
+    ("V_D9", "九"),
+    ("V_D10", "十"),
+    ("V_BI", "比"),
+    ("V_PING", "平"),
+    ("V_SWAP", "交换场地"),
+    ("V_L_SERVE", "左方发球"),
+    ("V_R_SERVE", "右方发球"),
 ]
 
 
@@ -71,17 +89,24 @@ def main():
 
     print(f"\n合计 {total/1024:.0f} KB，总时长 {total/2/RATE:.1f}s")
 
+    # 索引单独一个头文件：UI 侧只要 #define，不必把 600KB PCM 再复制一份
+    ids = []
+    ids.append("// 自动生成，勿手改：tools/gen_voice.py")
+    ids.append("#pragma once")
+    ids.append("")
+    ids.append("#define VOICE_RATE %d" % RATE)
+    ids.append("#define VOICE_COUNT %d" % len(pcm))
+    ids.append("")
+    for i, (name, _t, _d) in enumerate(pcm):
+        ids.append("#define VC_%s %d" % (name[2:], i))
+    with open(IDS_HEADER, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(ids) + "\n")
+
     with open(HEADER, "w", encoding="utf-8", newline="\n") as f:
         f.write("// 自动生成，勿手改：tools/gen_voice.py\n")
         f.write("// 语音：Microsoft Edge TTS (%s)，16kHz mono s16le\n" % VOICE)
         f.write("#pragma once\n\n")
-        f.write("#define VOICE_RATE %d\n" % RATE)
-        f.write("#define VOICE_COUNT %d\n\n" % len(pcm))
-
-        f.write("/* 片段索引 */\n")
-        for i, (name, _t, _d) in enumerate(pcm):
-            f.write("#define VC_%s %d\n" % (name[2:], i))
-        f.write("\n")
+        f.write('#include "voice_ids.h"\n\n')
 
         for name, _text, data in pcm:
             f.write(f"static const short {name}_pcm[] = {{\n")
@@ -96,7 +121,7 @@ def main():
         f.write("static const int g_voice_len[] = {\n")
         f.write("    " + ", ".join(str(len(d) // 2) for _, _, d in pcm) + ",\n};\n")
 
-    print("写出", HEADER)
+    print("写出", HEADER, "和", IDS_HEADER)
 
 
 if __name__ == "__main__":

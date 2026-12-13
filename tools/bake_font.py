@@ -45,13 +45,16 @@ def from_source():
     path = os.path.join("source", "main.c")
     if not os.path.exists(path):
         return cs
-    src = open(path, encoding="utf-8").read()
-    for m in re.finditer(r'"((?:\\.|[^"\\])*)"', src):
-        s = m.group(1)
-        s = s.replace("\\n", "").replace("\\t", "").replace('\\"', '"')
-        for ch in s:
-            if ord(ch) > 0x20:
-                cs.add(ch)
+    files = sorted(f for f in os.listdir("source") if f.endswith(".c"))
+    for f in files:
+        src = open(os.path.join("source", f), encoding="utf-8").read()
+        for m in re.finditer(r'"((?:\\.|[^"\\])*)"', src):
+            s = m.group(1)
+            s = s.replace("\\n", "").replace("\\t", "").replace('\\"', '"')
+            s = s.replace("%d", "").replace("%s", "").replace("%08X", "")
+            for ch in s:
+                if ord(ch) > 0x20:
+                    cs.add(ch)
     return cs
 
 

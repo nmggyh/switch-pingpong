@@ -1,949 +1,1280 @@
 /*
  * 乒乓球计分板 — Nintendo Switch homebrew (libnx)
  *
- * 中文界面 · 矢量字形（Noto Sans SC 烘焙图集）· 7 段数码管比分
- * 代码合成音效 · HD 震动反馈
+ * 中文/英文 · 矢量字形 · 7 段数码管比分 · 代码合成音效 · 中文语音播报 · HD 震动
  *
- * 规则：11 分制净胜 2 分；每 2 分换发，10 平后每 1 分换发；三/五/七局
+ * 规则：11 / 21 分制，净胜 2 分；每 2 分换发（平分后每 1 分换发）
+ *       单打 / 双打（A→X→B→Y 轮转）；每局换边，决胜局 5 分换边
  *
- * Build with devkitPro (devkitA64 + libnx). See README.md.
+ * 换边后的按键：分数永远记在「选手身份」上，换边只改显示映射；
+ *   A 加给「当前显示在左边」的一方 —— 屏幕与球台对齐，所见即所按。
+ *   设置里可改成「跟选手」（A 永远加给开赛时的左方）。
+ *
+ * 手柄：padConfigureInput(8, ...) + padInitializeAny()，拔出手柄、
+ *   单只 Joy-Con、Pro 手柄都能直接接管，不用重启程序。
  */
 
 #include <switch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
 #include <math.h>
-#include <malloc.h>
 
-#include "font_atlas.h"
-#include "voice_data.h"
-
-/* ------------------------------------------------------------------ */
-/*  显示                                                               */
-/* ------------------------------------------------------------------ */
+#include "gfx.h"
+#include "game.h"
+#include "audio.h"
+#include "i18n.h"
+#include "data.h"
 
 #define W 1280
 #define H 720
 
-/* PIXEL_FORMAT_RGBA_8888 -> 内存字节序为 R,G,B,A */
-#define RGB(r, g, b) ((u32)(r) | ((u32)(g) << 8) | ((u32)(b) << 16) | 0xFF000000u)
-
-#define C_BG       RGB(10, 13, 18)
-#define C_PANEL    RGB(20, 25, 33)
-#define C_PANEL2   RGB(30, 37, 48)
-#define C_TEXT     RGB(230, 237, 243)
-#define C_MUTED    RGB(120, 134, 150)
-#define C_P1       RGB(255, 77, 77)
-#define C_P2       RGB(52, 211, 255)
-#define C_SERVE    RGB(255, 214, 64)
-#define C_BLACK    RGB(0, 0, 0)
-
-static u32 *g_fb = NULL;
-static u32 g_stride = 0;
-static int g_frame = 0;
-
-static inline void put_px(int x, int y, u32 c)
-{
-    if (x < 0 || y < 0 || x >= W || y >= H) return;
-    g_fb[y * g_stride + x] = c;
-}
-
-static void fill_rect(int x, int y, int w, int h, u32 c)
-{
-    if (w <= 0 || h <= 0) return;
-    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > W) x1 = W;
-    if (y1 > H) y1 = H;
-    for (int yy = y0; yy < y1; yy++) {
-        u32 *row = g_fb + yy * g_stride;
-        for (int xx = x0; xx < x1; xx++) row[xx] = c;
-    }
-}
-
-static void outline_rect(int x, int y, int w, int h, int t, u32 c)
-{
-    fill_rect(x, y, w, t, c);
-    fill_rect(x, y + h - t, w, t, c);
-    fill_rect(x, y, t, h, c);
-    fill_rect(x + w - t, y, t, h, c);
-}
-
-static inline u32 blend_px(u32 dst, u32 src, int a)
-{
-    int dr = dst & 0xFF, dg = (dst >> 8) & 0xFF, db = (dst >> 16) & 0xFF;
-    int sr = src & 0xFF, sg = (src >> 8) & 0xFF, sb = (src >> 16) & 0xFF;
-    int r = dr + (sr - dr) * a / 255;
-    int g = dg + (sg - dg) * a / 255;
-    int b = db + (sb - db) * a / 255;
-    return (u32)r | ((u32)g << 8) | ((u32)b << 16) | 0xFF000000u;
-}
-
-static void blend_rect(int x, int y, int w, int h, u32 c, int a)
-{
-    if (w <= 0 || h <= 0) return;
-    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > W) x1 = W;
-    if (y1 > H) y1 = H;
-    for (int yy = y0; yy < y1; yy++) {
-        u32 *row = g_fb + yy * g_stride;
-        for (int xx = x0; xx < x1; xx++) row[xx] = blend_px(row[xx], c, a);
-    }
-}
-
 /* ------------------------------------------------------------------ */
-/*  字形渲染（图集 + 双线性缩放 + 按字号缓存）                          */
+/*  设置                                                               */
 /* ------------------------------------------------------------------ */
-
-#define CACHE_MAX 1600
 
 typedef struct {
-    unsigned int cp;
-    int size;
-    int w, h;
-    int ox, oy;
-    unsigned char *px;
-} CXGlyph;
+    int mode, bestOf, target;
+    int handi[2];
+    int nameIdx[4];
+    int theme, palette, lang;
+    int voiceMode;      /* 0 每分  1 关键分  2 关 */
+    int confirm;        /* 0 关  1 双击确认 */
+    int swapFollow;     /* 0 跟屏幕  1 跟选手 */
+    int burnin;
+} Settings;
 
-static CXGlyph g_cache[CACHE_MAX];
-static int g_cache_n = 0;
+typedef struct { u32 bg, panel, panel2, text, muted, p1, p2, serve, shadow; } Theme;
 
-static const Glyph *atlas_find(unsigned int cp)
+static const char *ROSTER[] = {
+    "左方", "右方", "张三", "李四", "王五", "赵六", "陈七", "周八", "吴九", "郑十"
+};
+#define ROSTER_N ((int)(sizeof(ROSTER) / sizeof(ROSTER[0])))
+
+static Settings S;
+static Theme TH;
+static Game G;
+
+enum { SCR_SETUP = 0, SCR_PLAY, SCR_STATS };
+
+static int g_screen = SCR_SETUP;
+static int g_frame = 0;
+
+/* 计时 / 提示 */
+static u64 g_swap_at = 0;
+static u64 g_break_at = 0;
+static int g_tick_sec = 99;
+static u64 g_last_point = 0;
+static int g_pend_team = -1;
+static u64 g_pend_at = 0;
+static int g_msg_id = -1;
+static int g_saved = 0;
+
+/* 设置页 */
+static int g_row = 0, g_row_top = 0;
+
+/* 手柄 */
+static PadState g_pad;
+static int g_was_conn = 1;
+
+static int g_fb_w = 1280, g_fb_h = 720;
+
+static u64 now_ms(void) { return svcGetSystemTick() / 19200ULL; }
+
+static void settings_defaults(void)
 {
-    int n = (int)(sizeof(g_glyphs) / sizeof(g_glyphs[0]));
-    for (int i = 0; i < n; i++)
-        if (g_glyphs[i].cp == cp) return &g_glyphs[i];
-    return NULL;
+    S.mode = MODE_SINGLE;
+    S.bestOf = 5;
+    S.target = 11;
+    S.handi[0] = S.handi[1] = 0;
+    S.nameIdx[0] = 0; S.nameIdx[1] = 1; S.nameIdx[2] = 2; S.nameIdx[3] = 3;
+    S.theme = 0;
+    S.palette = 0;
+    S.lang = 0;
+    S.voiceMode = 1;
+    S.confirm = 0;
+    S.swapFollow = 0;
+    S.burnin = 1;
 }
 
-static inline int atlas_at(int x, int y)
+static void theme_apply(void)
 {
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x >= ATLAS_W) x = ATLAS_W - 1;
-    if (y >= ATLAS_H) y = ATLAS_H - 1;
-    return g_atlas[y * ATLAS_W + x];
-}
-
-/* UTF-8 解一个码位 */
-static unsigned int utf8_next(const unsigned char **p)
-{
-    unsigned char c = **p;
-    if (c < 0x80) { (*p)++; return c; }
-    if ((c & 0xE0) == 0xC0 && (*p)[1]) {
-        unsigned int v = ((unsigned int)(c & 0x1F) << 6) | ((*p)[1] & 0x3F);
-        *p += 2; return v;
-    }
-    if ((c & 0xF0) == 0xE0 && (*p)[1] && (*p)[2]) {
-        unsigned int v = ((unsigned int)(c & 0x0F) << 12)
-                       | ((unsigned int)((*p)[1] & 0x3F) << 6)
-                       | ((*p)[2] & 0x3F);
-        *p += 3; return v;
-    }
-    if ((c & 0xF8) == 0xF0) { *p += 4; return 0xFFFD; }
-    (*p)++; return c;
-}
-
-static CXGlyph *cached_glyph(unsigned int cp, int size)
-{
-    for (int i = 0; i < g_cache_n; i++)
-        if (g_cache[i].cp == cp && g_cache[i].size == size)
-            return &g_cache[i];
-
-    const Glyph *g = atlas_find(cp);
-    if (!g || g_cache_n >= CACHE_MAX) return NULL;
-
-    CXGlyph *d = &g_cache[g_cache_n];
-    d->cp = cp;
-    d->size = size;
-    d->px = NULL;
-    d->w = d->h = 0;
-
-    float s = (float)size / (float)ATLAS_EM;
-    d->ox = (int)(g->left * s + 0.5f);
-    d->oy = (int)(g->top * s + 0.5f);
-
-    if (g->w > 0 && g->h > 0) {
-        int nw = (int)(g->w * s + 0.5f); if (nw < 1) nw = 1;
-        int nh = (int)(g->h * s + 0.5f); if (nh < 1) nh = 1;
-        unsigned char *px = (unsigned char *)malloc((size_t)nw * (size_t)nh);
-        if (!px) { g_cache_n++; return d; }
-
-        for (int dy = 0; dy < nh; dy++) {
-            float sy = ((float)dy + 0.5f) / s - 0.5f;
-            int y0 = (int)floorf(sy);
-            float fy = sy - (float)y0;
-            for (int dx = 0; dx < nw; dx++) {
-                float sx = ((float)dx + 0.5f) / s - 0.5f;
-                int x0 = (int)floorf(sx);
-                float fx = sx - (float)x0;
-
-                float v00 = (float)atlas_at(g->x + x0,     g->y + y0);
-                float v10 = (float)atlas_at(g->x + x0 + 1, g->y + y0);
-                float v01 = (float)atlas_at(g->x + x0,     g->y + y0 + 1);
-                float v11 = (float)atlas_at(g->x + x0 + 1, g->y + y0 + 1);
-
-                float t = (v00 * (1.0f - fx) + v10 * fx) * (1.0f - fy)
-                        + (v01 * (1.0f - fx) + v11 * fx) * fy;
-                px[dy * nw + dx] = (unsigned char)(t + 0.5f);
-            }
-        }
-        d->w = nw; d->h = nh; d->px = px;
+    if (S.theme == 0) {
+        TH.bg = GFX_RGB(10, 13, 18);
+        TH.panel = GFX_RGB(20, 25, 33);
+        TH.panel2 = GFX_RGB(36, 44, 57);
+        TH.text = GFX_RGB(232, 238, 244);
+        TH.muted = GFX_RGB(122, 136, 152);
+        TH.shadow = GFX_RGB(0, 0, 0);
+    } else {
+        TH.bg = GFX_RGB(240, 243, 248);
+        TH.panel = GFX_RGB(255, 255, 255);
+        TH.panel2 = GFX_RGB(210, 219, 230);
+        TH.text = GFX_RGB(22, 28, 38);
+        TH.muted = GFX_RGB(110, 122, 138);
+        TH.shadow = GFX_RGB(150, 162, 176);
     }
 
-    g_cache_n++;
-    return d;
-}
-
-static void blit_alpha(int px, int py, const unsigned char *a, int w, int h, u32 c)
-{
-    int sr = c & 0xFF, sg = (c >> 8) & 0xFF, sb = (c >> 16) & 0xFF;
-    u32 solid = (u32)sr | ((u32)sg << 8) | ((u32)sb << 16) | 0xFF000000u;
-    for (int yy = 0; yy < h; yy++) {
-        int dy = py + yy;
-        if (dy < 0 || dy >= H) continue;
-        u32 *row = g_fb + dy * g_stride;
-        const unsigned char *arow = a + yy * w;
-        for (int xx = 0; xx < w; xx++) {
-            int dx = px + xx;
-            if (dx < 0 || dx >= W) continue;
-            int al = arow[xx];
-            if (al == 0) continue;
-            row[dx] = (al == 255) ? solid : blend_px(row[dx], solid, al);
-        }
-    }
-}
-
-/* y 为行框顶端；字号 size 对应 em 高度 */
-static void draw_text(int x, int y, int size, const char *s, u32 c)
-{
-    float sc = (float)size / (float)ATLAS_EM;
-    float cx = (float)x;
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p) {
-        unsigned int cp = utf8_next(&p);
-        const Glyph *g = atlas_find(cp);
-        if (!g) { cx += (float)size * 0.5f; continue; }
-        CXGlyph *cg = cached_glyph(cp, size);
-        if (cg && cg->px)
-            blit_alpha((int)(cx + 0.5f) + cg->ox, y + cg->oy, cg->px, cg->w, cg->h, c);
-        cx += (float)g->adv * sc;
-    }
-}
-
-static float text_width_f(int size, const char *s)
-{
-    float sc = (float)size / (float)ATLAS_EM;
-    float w = 0.0f;
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p) {
-        unsigned int cp = utf8_next(&p);
-        const Glyph *g = atlas_find(cp);
-        w += g ? (float)g->adv * sc : (float)size * 0.5f;
-    }
-    return w;
-}
-
-static void draw_text_center(int cx, int y, int size, const char *s, u32 c)
-{
-    int w = (int)(text_width_f(size, s) + 0.5f);
-    draw_text(cx - w / 2, y, size, s, c);
-}
-
-/* ------------------------------------------------------------------ */
-/*  7 段数码管                                                          */
-/* ------------------------------------------------------------------ */
-
-/* bit0..6 = 段 a,b,c,d,e,f,g */
-static void draw_7seg(int x, int y, int w, int h, int digit, u32 on, u32 off)
-{
-    static const uint8_t SEG[10] = {
-        0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
-    };
-    int t = w / 6;
-    if (t < 6) t = 6;
-
-    int ym = y + (h - t) / 2;
-    int xL = x, xR = x + w - t;
-    int hx = x + t, hw = w - 2 * t;
-    int tv0 = y + t + t / 2, tv1 = ym - t / 2;
-    int bv0 = ym + t + t / 2, bv1 = y + h - t - t / 2;
-
-    uint8_t m = SEG[digit % 10];
-#define SEGON(n) ((m >> (n)) & 1)
-    fill_rect(hx, y, hw, t, SEGON(0) ? on : off);
-    fill_rect(xR, tv0, t, tv1 - tv0, SEGON(1) ? on : off);
-    fill_rect(xR, bv0, t, bv1 - bv0, SEGON(2) ? on : off);
-    fill_rect(hx, y + h - t, hw, t, SEGON(3) ? on : off);
-    fill_rect(xL, bv0, t, bv1 - bv0, SEGON(4) ? on : off);
-    fill_rect(xL, tv0, t, tv1 - tv0, SEGON(5) ? on : off);
-    fill_rect(hx, ym, hw, t, SEGON(6) ? on : off);
-#undef SEGON
-}
-
-/* ------------------------------------------------------------------ */
-/*  音效（48kHz 立体声，运行时合成，无音频素材）                        */
-/* ------------------------------------------------------------------ */
-
-#define ARATE         48000
-#define ABUF_SAMPLES  65536          /* 1.36s @48k，容得下最长的一句播报 */
-#define ABUF_BYTES    (ABUF_SAMPLES * 4)
-
-enum { SFX_NONE = -1, SFX_P1 = 0, SFX_P2 = 1, SFX_GP = 2, SFX_GAME = 3, SFX_MATCH = 4 };
-
-/* 语音队列：主线程入队，音频线程出队（单生产者/单消费者） */
-static volatile int g_vq[16];
-static volatile int g_vq_head = 0, g_vq_tail = 0;
-
-static void voice_enqueue(int id)
-{
-    int nxt = (g_vq_head + 1) & 15;
-    if (nxt == g_vq_tail) return;      /* 队列满就丢，不阻塞 UI */
-    g_vq[g_vq_head] = id;
-    g_vq_head = nxt;
-}
-
-static s16 g_abuf[ABUF_SAMPLES * 2] __attribute__((aligned(0x1000)));
-static AudioOutBuffer g_aob;
-static volatile int g_sfx_req = SFX_NONE;
-static volatile int g_audio_ok = 0;
-static volatile int g_audio_run = 1;
-
-/* 音频自检：0=未启动 1=已就绪 2=audoutInitialize 失败 3=StartAudioOut 失败
-   4=缓冲被拒 5=线程没起来 */
-static volatile int g_audio_stage = 0;
-static volatile unsigned g_audio_err = 0;
-static volatile int g_audio_played = 0;
-static volatile u32 g_rate = 48000;   /* 由设备回读的实际采样率 */
-
-static Thread g_ath;
-static u8 *g_astack = NULL;
-static int g_ath_started = 0;
-
-static void add_tone(int *pos, float freq, float dur, float vol)
-{
-    int rate = (int)g_rate;
-    int n = (int)(dur * (float)rate);
-    int start = *pos;
-    int atk = (int)(0.006f * (float)rate);
-    if (atk < 1) atk = 1;
-
-    for (int i = 0; i < n; i++) {
-        int idx = start + i;
-        if (idx >= ABUF_SAMPLES) break;
-        float env;
-        if (i < atk) {
-            env = (float)i / (float)atk;
-        } else {
-            int tail = n - atk;
-            float u = (tail > 0) ? (float)(i - atk) / (float)tail : 1.0f;
-            env = (1.0f - u);
-            env *= env;
-        }
-        float t = (float)i / (float)rate;
-        float v = sinf(2.0f * 3.14159265f * freq * t) * env * vol;
-        s16 s = (s16)(v * 32767.0f);
-        g_abuf[idx * 2 + 0] = s;
-        g_abuf[idx * 2 + 1] = s;
-    }
-
-    *pos = start + n;
-    if (*pos > ABUF_SAMPLES) *pos = ABUF_SAMPLES;
-}
-
-static int synth_sfx(int id)
-{
-    int pos = 0;
-    switch (id) {
-    case SFX_P1:
-        add_tone(&pos, 1244.5f, 0.15f, 0.20f);
+    switch (S.palette) {
+    case 1:
+        TH.p1 = GFX_RGB(255, 150, 60);
+        TH.p2 = GFX_RGB(48, 205, 140);
         break;
-    case SFX_P2:
-        add_tone(&pos, 830.6f, 0.15f, 0.20f);
-        break;
-    case SFX_GP:
-        add_tone(&pos, 987.8f, 0.11f, 0.22f);
-        pos += (int)g_rate / 100;
-        add_tone(&pos, 1318.5f, 0.20f, 0.22f);
-        break;
-    case SFX_GAME:
-        add_tone(&pos, 784.0f, 0.11f, 0.22f);
-        pos += (int)g_rate / 100;
-        add_tone(&pos, 987.8f, 0.11f, 0.22f);
-        pos += (int)g_rate / 100;
-        add_tone(&pos, 1318.5f, 0.26f, 0.22f);
-        break;
-    case SFX_MATCH:
-        add_tone(&pos, 659.3f, 0.11f, 0.20f);
-        pos += (int)g_rate / 100;
-        add_tone(&pos, 784.0f, 0.11f, 0.20f);
-        pos += (int)g_rate / 100;
-        add_tone(&pos, 987.8f, 0.11f, 0.20f);
-        pos += (int)g_rate / 100;
-        add_tone(&pos, 1318.5f, 0.38f, 0.24f);
+    case 2:
+        TH.p1 = GFX_RGB(186, 120, 255);
+        TH.p2 = GFX_RGB(255, 205, 70);
         break;
     default:
-        return 0;
+        TH.p1 = GFX_RGB(255, 77, 77);
+        TH.p2 = GFX_RGB(52, 211, 255);
+        break;
     }
-    return pos;
-}
-
-/* 16kHz 语音片段 → 设备采样率（48kHz），线性插值，写进 g_abuf */
-static int voice_to_buf(int id)
-{
-    if (id < 0 || id >= VOICE_COUNT) return 0;
-    const short *src = g_voice[id];
-    int n = g_voice_len[id];
-    if (n < 2) return 0;
-
-    const double step = 16000.0 / (double)g_rate;   /* 每个输出样本跨过的源样本数 */
-    int outn = 0;
-
-    for (double sp = 0.0; outn < ABUF_SAMPLES; sp += step) {
-        int i = (int)sp;
-        if (i >= n - 1) break;
-        double fr = sp - (double)i;
-        int v = (int)((double)src[i] * (1.0 - fr) + (double)src[i + 1] * fr);
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
-        s16 sv = (s16)v;
-        g_abuf[outn * 2 + 0] = sv;
-        g_abuf[outn * 2 + 1] = sv;
-        outn++;
-    }
-    return outn;
-}
-
-/* 把已经填好的 g_abuf 前 samples 个立体声样本送进音频设备并等播完 */
-static void audio_send(int samples)
-{
-    if (samples <= 0) return;
-
-    memset(&g_aob, 0, sizeof(g_aob));
-    g_aob.next = NULL;
-    g_aob.buffer = g_abuf;
-    g_aob.buffer_size = ABUF_BYTES;
-    g_aob.data_size = (u64)samples * 4;
-    g_aob.data_offset = 0;
-
-    Result rc = audoutAppendAudioOutBuffer(&g_aob);
-    if (R_FAILED(rc)) {
-        if (g_audio_stage == 1) { g_audio_stage = 4; g_audio_err = (unsigned)rc; }
-        return;
-    }
-
-    AudioOutBuffer *rel = NULL;
-    u32 cnt = 0;
-    audoutWaitPlayFinish(&rel, &cnt, 2000000000ULL);
-    g_audio_played++;
-}
-
-static void audio_thread(void *arg)
-{
-    (void)arg;
-
-    /* 注意：audoutInitialize() 内部已经打开了默认输出设备
-       （DeviceOut / 48kHz / 立体声 / s16）。**不能**再调
-       audoutOpenAudioOut(NULL, NULL, ...) ——它的两个设备名参数是 0x100 字节
-       缓冲区，传 NULL 会让内核返回 0xD401（invalid current memory）。 */
-    Result rc = audoutInitialize();
-    if (R_FAILED(rc)) {
-        g_audio_err = (unsigned)rc;
-        g_audio_stage = 2;
-        return;
-    }
-
-    g_rate = audoutGetSampleRate();
-    if (g_rate < 8000) g_rate = ARATE;
-
-    rc = audoutStartAudioOut();
-    if (R_FAILED(rc)) {
-        g_audio_err = (unsigned)rc;
-        g_audio_stage = 3;
-        audoutExit();
-        return;
-    }
-
-    g_audio_ok = 1;
-    g_audio_stage = 1;
-
-    while (g_audio_run) {
-        int did = 0;
-
-        /* 语音优先：一句一句放，句间留 20ms 自然停顿 */
-        while (g_vq_tail != g_vq_head) {
-            int id = g_vq[g_vq_tail];
-            g_vq_tail = (g_vq_tail + 1) & 15;
-
-            memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
-            int n = voice_to_buf(id);
-            if (n > 0) {
-                audio_send(n);
-                did = 1;
-            }
-        }
-
-        if (did) { svcSleepThread(20000000ULL); continue; }
-
-        int id = g_sfx_req;
-        if (id != SFX_NONE) {
-            g_sfx_req = SFX_NONE;
-            memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
-            int n = synth_sfx(id);
-            if (n > 0) audio_send(n);
-        }
-        svcSleepThread(1000000ULL);
-    }
-
-    audoutStopAudioOut();
-    audoutExit();
-    g_audio_ok = 0;
+    TH.serve = (S.theme == 0) ? GFX_RGB(255, 214, 64) : GFX_RGB(214, 146, 0);
 }
 
 /* ------------------------------------------------------------------ */
-/*  震动                                                                */
+/*  震动                                                               */
 /* ------------------------------------------------------------------ */
 
 static HidVibrationDeviceHandle g_vib[2];
-static HidVibrationValue g_vibval[2];
+static HidVibrationValue g_vib_val[2];
 static int g_vib_n = 0;
-static int g_vib_until = -1;
+static u64 g_vib_until = 0;
 
 static void vib_init(void)
 {
-    if (R_SUCCEEDED(hidInitializeVibrationDevices(g_vib, 2, HidNpadIdType_No1,
-                                                  HidNpadStyleTag_NpadJoyDual)))
-        g_vib_n = 2;
-    else if (R_SUCCEEDED(hidInitializeVibrationDevices(g_vib, 1, HidNpadIdType_Handheld,
-                                                       HidNpadStyleTag_NpadHandheld)))
-        g_vib_n = 1;
-    else
-        g_vib_n = 0;
+    static const struct { HidNpadIdType id; HidNpadStyleTag style; int n; } cand[] = {
+        { HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld, 2 },
+        { HidNpadIdType_No1,      HidNpadStyleTag_NpadJoyDual,  2 },
+        { HidNpadIdType_No1,      HidNpadStyleTag_NpadFullKey,  1 },
+        { HidNpadIdType_No2,      HidNpadStyleTag_NpadJoyDual,  2 },
+    };
+
+    g_vib_n = 0;
+    for (unsigned i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
+        if (R_SUCCEEDED(hidInitializeVibrationDevices(g_vib, cand[i].n, cand[i].id, cand[i].style))) {
+            g_vib_n = cand[i].n;
+            return;
+        }
+    }
 }
 
 static void vib_send(float amp)
 {
     if (g_vib_n <= 0) return;
     for (int i = 0; i < g_vib_n; i++) {
-        g_vibval[i].amp_low = amp;
-        g_vibval[i].freq_low = 160.0f;
-        g_vibval[i].amp_high = amp * 0.45f;
-        g_vibval[i].freq_high = 320.0f;
+        g_vib_val[i].amp_low = amp;
+        g_vib_val[i].freq_low = 160.0f;
+        g_vib_val[i].amp_high = amp * 0.45f;
+        g_vib_val[i].freq_high = 320.0f;
     }
-    hidSendVibrationValues(g_vib, g_vibval, g_vib_n);
+    hidSendVibrationValues(g_vib, g_vib_val, g_vib_n);
 }
 
-static void vib_pulse(void)
+static void vib_pulse(float amp, u64 ms)
 {
     if (g_vib_n <= 0) return;
-    vib_send(0.55f);
-    g_vib_until = g_frame + 8;
+    vib_send(amp);
+    g_vib_until = now_ms() + ms;
 }
 
 static void vib_tick(void)
 {
-    if (g_vib_until > 0 && g_frame >= g_vib_until) {
-        g_vib_until = -1;
+    if (g_vib_until && now_ms() >= g_vib_until) {
+        g_vib_until = 0;
         vib_send(0.0f);
     }
 }
 
 /* ------------------------------------------------------------------ */
-/*  比赛状态                                                            */
+/*  输入                                                               */
 /* ------------------------------------------------------------------ */
 
-enum { PH_PLAY = 0, PH_GAME = 1, PH_MATCH = 2 };
-
-#define MAX_HIST 512
-
-typedef struct {
-    int s0, s1;
-    int g0, g1;
-    int phase;
-} Snapshot;
-
-typedef struct {
-    int s[2];
-    int games[2];
-    int target;
-    int bestOf;
-    int gameNo;
-    int startServer;
-    int phase;
-    int winner;
-    int histLen;
-    Snapshot hist[MAX_HIST];
-} Game;
-
-static const char *NAME[2] = { "左方", "右方" };
-
-static int games_needed(const Game *g) { return (g->bestOf + 1) / 2; }
-
-static void reset_match(Game *g)
+/* configure 8 个 player，并把 No1..No8 + Handheld 全挂到同一个 PadState。
+   拔出手柄（变成两个单只 Joy-Con）、插回、接 Pro 手柄都能继续读。 */
+static void input_init(void)
 {
-    g->s[0] = g->s[1] = 0;
-    g->games[0] = g->games[1] = 0;
-    if (g->bestOf != 3 && g->bestOf != 5 && g->bestOf != 7) g->bestOf = 5;
-    g->target = 11;
-    g->gameNo = 1;
-    g->startServer = 0;
-    g->phase = PH_PLAY;
-    g->winner = -1;
-    g->histLen = 0;
+    padConfigureInput(8, HidNpadStyleSet_NpadStandard);
+    padInitializeAny(&g_pad);
 }
 
-static int current_server(const Game *g)
+/* 上下：-1 上，1 下（首按 320ms 后每 90ms 重复） */
+static int nav_dir(PadState *pad)
 {
-    int total = g->s[0] + g->s[1];
-    int base;
-    if (total < 20) base = total / 2;
-    else            base = 10 + (total - 20);
-    return (g->startServer + base) & 1;
+    static u64 next_ms = 0;
+    u64 now = now_ms();
+    u64 held = padGetButtons(pad);
+    HidAnalogStickState st = padGetStickPos(pad, 0);
+    int dir = 0;
+
+    if ((held & HidNpadButton_Up) || st.y > 14000) dir = -1;
+    else if ((held & HidNpadButton_Down) || st.y < -14000) dir = 1;
+
+    if (!dir) { next_ms = 0; return 0; }
+    if (next_ms == 0 || now >= next_ms) {
+        next_ms = now + (next_ms ? 90 : 320);
+        return dir;
+    }
+    return 0;
 }
 
-static void push_hist(Game *g)
+static int adj_dir(PadState *pad)
 {
-    if (g->histLen >= MAX_HIST) return;
-    Snapshot *sn = &g->hist[g->histLen++];
-    sn->s0 = g->s[0];
-    sn->s1 = g->s[1];
-    sn->g0 = g->games[0];
-    sn->g1 = g->games[1];
-    sn->phase = g->phase;
+    static u64 next_ms = 0;
+    u64 now = now_ms();
+    u64 held = padGetButtons(pad);
+    HidAnalogStickState st = padGetStickPos(pad, 0);
+    int dir = 0;
+
+    if ((held & HidNpadButton_Left) || st.x < -14000) dir = -1;
+    else if ((held & HidNpadButton_Right) || st.x > 14000) dir = 1;
+
+    if (!dir) { next_ms = 0; return 0; }
+    if (next_ms == 0 || now >= next_ms) {
+        next_ms = now + (next_ms ? 90 : 320);
+        return dir;
+    }
+    return 0;
 }
 
-static void undo(Game *g)
+static void input_recover(void)
 {
-    if (g->histLen <= 0) return;
-    Snapshot *sn = &g->hist[--g->histLen];
-    g->s[0] = sn->s0;
-    g->s[1] = sn->s1;
-    g->games[0] = sn->g0;
-    g->games[1] = sn->g1;
-    g->phase = sn->phase;
-    g->winner = -1;
-}
-
-static int is_game_point(const Game *g, int p)
-{
-    if (g->phase != PH_PLAY) return 0;
-    int a = g->s[p] + 1;
-    int b = g->s[1 - p];
-    return (a >= g->target && (a - b) >= 2);
-}
-
-static int is_match_point(const Game *g, int p)
-{
-    return is_game_point(g, p) && (g->games[p] + 1 >= games_needed(g));
-}
-
-static void add_point(Game *g, int p)
-{
-    if (g->phase != PH_PLAY) return;
-
-    int gp0 = is_game_point(g, 0);
-    int gp1 = is_game_point(g, 1);
-
-    push_hist(g);
-    g->s[p]++;
-
-    int a = g->s[p], b = g->s[1 - p];
-    if (a >= g->target && (a - b) >= 2) {
-        g->games[p]++;
-        g->winner = p;
-        if (g->games[p] >= games_needed(g)) {
-            g->phase = PH_MATCH;
-            voice_enqueue(VC_MATCH);
-            voice_enqueue(p == 0 ? VC_L_WIN : VC_R_WIN);
-        } else {
-            g->phase = PH_GAME;
-            int gi = g->gameNo;
-            if (gi < 1) gi = 1;
-            if (gi > 7) gi = 7;
-            voice_enqueue(VC_G1 + (gi - 1));   /* 「第 N 局结束」 */
+    int conn = padIsConnected(&g_pad) ? 1 : 0;
+    if (conn != g_was_conn) {
+        g_was_conn = conn;
+        if (conn) {
+            input_init();
+            vib_init();
         }
-        vib_send(0.75f);
-        g_vib_until = g_frame + 22;
-        return;
     }
-
-    int ngp0 = is_game_point(g, 0);
-    int ngp1 = is_game_point(g, 1);
-    if (ngp0 && !gp0) {
-        voice_enqueue(is_match_point(g, 0) ? VC_L_MP : VC_L_GP);
-    } else if (ngp1 && !gp1) {
-        voice_enqueue(is_match_point(g, 1) ? VC_R_MP : VC_R_GP);
-    } else {
-        g_sfx_req = (p == 0) ? SFX_P1 : SFX_P2;
-    }
-
-    vib_pulse();
-}
-
-static void next_game(Game *g)
-{
-    if (g->phase != PH_GAME) return;
-    g->s[0] = g->s[1] = 0;
-    g->gameNo++;
-    g->startServer ^= 1;
-    g->phase = PH_PLAY;
-    g->winner = -1;
-    g->histLen = 0;
-}
-
-static void reset_points(Game *g)
-{
-    if (g->phase != PH_PLAY) return;
-    g->s[0] = g->s[1] = 0;
-    g->histLen = 0;
-}
-
-static void cycle_best_of(Game *g, int dir)
-{
-    if (!(g->games[0] == 0 && g->games[1] == 0 &&
-          g->s[0] == 0 && g->s[1] == 0 && g->phase == PH_PLAY))
-        return;
-    static const int opts[3] = { 3, 5, 7 };
-    int idx = (g->bestOf == 3) ? 0 : (g->bestOf == 5 ? 1 : 2);
-    idx += dir;
-    if (idx < 0) idx = 0;
-    if (idx > 2) idx = 2;
-    g->bestOf = opts[idx];
 }
 
 /* ------------------------------------------------------------------ */
-/*  绘制                                                                */
+/*  小工具                                                             */
 /* ------------------------------------------------------------------ */
 
-static void draw_panel(const Game *g, int i, int x, int y, int w, int h, int serving)
+static const char *disp_name(const Game *g, int team)
 {
-    u32 accent = (i == 0) ? C_P1 : C_P2;
-    u32 off    = C_PANEL;
+    if (g->mode == MODE_DOUBLE) return g->name[team * 2];
+    return g->name[team];
+}
 
-    fill_rect(x, y, w, h, C_PANEL);
-    outline_rect(x, y, w, h, 2, C_PANEL2);
-    fill_rect(x, y, w, 6, accent);
-    if (serving) fill_rect(x, y + h - 8, w, 8, C_SERVE);
+static int team_left(const Game *g)
+{
+    if (S.swapFollow) return 0;          /* 跟选手：A 永远是身份 0 */
+    return game_left_team(g);
+}
 
-    draw_text(x + 30, y + 20, 30, NAME[i], accent);
+static int team_right(const Game *g) { return 1 - team_left(g); }
 
-    int dw = 116, dh = 196, gap = 26;
+/* ------------------------------------------------------------------ */
+/*  绘制：通用件                                                        */
+/* ------------------------------------------------------------------ */
+
+static void chip(int x, int y, const char *s, int size, u32 fg, u32 bg)
+{
+    int padx = 18, pady = 8;
+    int w = gfx_text_w(size, s) + padx * 2;
+    int h = size + pady * 2;
+    gfx_round(x, y, w, h, h / 2, bg);
+    gfx_text(x + padx, y + pady - size / 8, size, s, fg);
+}
+
+static void status_badges(void)
+{
+    if (audio_stage() != 1) {
+        char b[80];
+        snprintf(b, sizeof(b), "audio 0x%08X st %d", audio_err(), audio_stage());
+        gfx_text(40, 690, 16, b, TH.serve);
+    }
+    if (!padIsConnected(&g_pad)) {
+        gfx_text_r(W - 40, 690, 18, T(STR_NO_PAD), TH.serve);
+    }
+}
+
+static void draw_topbar(const Game *g)
+{
+    char b[96], g1[48];
+
+    gfx_rect(0, 0, W, 92, TH.panel);
+    gfx_rect(0, 92, W, 2, TH.panel2);
+
+    gfx_text(40, 12, 34, T(STR_TITLE), TH.text);
+    gfx_rect(40, 74, 116, 5, TH.p1);
+    gfx_rect(160, 74, 58, 5, TH.p2);
+
+    snprintf(g1, sizeof(g1), T(STR_GAME_FMT), g->gameNo);
+    snprintf(b, sizeof(b), "%s · BO%d", g1, g->bestOf);
+    gfx_text_r(W - 40, 14, 22, b, TH.muted);
+
+    snprintf(b, sizeof(b), T(STR_POINTS_FMT), g->target);
+    gfx_text_r(W - 40, 48, 22, b, TH.text);
+}
+
+/* ------------------------------------------------------------------ */
+/*  绘制：比分面板                                                      */
+/* ------------------------------------------------------------------ */
+
+static void panel_names(const Game *g, int team, int x, int y, int size)
+{
+    int srv = game_serving_player(g);
+    int srv_team = game_team_of_player(srv);
+    int cnt = (g->mode == MODE_DOUBLE) ? 2 : 1;
+    int cx = x;
+
+    for (int k = 0; k < cnt; k++) {
+        int idx = (g->mode == MODE_DOUBLE) ? team * 2 + k : team;
+        int is_srv = (srv_team == team) &&
+                     ((g->mode == MODE_DOUBLE) ? (srv % 2 == k) : 1);
+        u32 col = is_srv ? TH.serve : ((team == 0) ? TH.p1 : TH.p2);
+
+        const char *nm = g->name[idx];
+        gfx_text(cx, y, size, nm, col);
+        cx += gfx_text_w(size, nm);
+
+        if (k + 1 < cnt) {
+            gfx_text(cx, y, size, " / ", TH.muted);
+            cx += gfx_text_w(size, " / ");
+        }
+    }
+}
+
+static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int serving)
+{
+    u32 accent = (team == 0) ? TH.p1 : TH.p2;
+
+    gfx_round_a(x + 4, y + 6, w, h, 20, TH.shadow, S.theme ? 40 : 90);
+    gfx_round(x, y, w, h, 20, TH.panel);
+    gfx_round(x, y, w, 8, 4, accent);
+
+    panel_names(g, team, x + 28, y + 24, 26);
+
+    int dw = 116, dh = 192, gap = 24;
     int total = 2 * dw + gap;
     int sx = x + (w - total) / 2;
-    int sy = y + 64;
-    draw_7seg(sx, sy, dw, dh, g->s[i] / 10, accent, off);
-    draw_7seg(sx + dw + gap, sy, dw, dh, g->s[i] % 10, accent, off);
+    int sy = y + 72;
 
-    if (is_match_point(g, i)) {
-        if (((g_frame / 30) & 1) == 0)
-            draw_text_center(x + w / 2, y + 282, 26, "赛点", C_SERVE);
-    } else if (is_game_point(g, i)) {
-        if (((g_frame / 30) & 1) == 0)
-            draw_text_center(x + w / 2, y + 282, 26, "局点", C_TEXT);
+    gfx_7seg(sx, sy, dw, dh, g->s[team] / 10, accent, TH.panel2);
+    gfx_7seg(sx + dw + gap, sy, dw, dh, g->s[team] % 10, accent, TH.panel2);
+
+    /* 局点 / 赛点：呼吸脉冲 */
+    if (g->phase == PH_PLAY) {
+        const char *tag = NULL;
+        u32 col = TH.serve;
+        if (game_is_match_point(g, team)) tag = T(STR_MATCH_PT);
+        else if (game_is_game_point(g, team)) { tag = T(STR_GAME_PT); col = TH.text; }
+
+        if (tag) {
+            float ph = (float)(now_ms() % 900) / 900.0f;
+            float k = 0.5f + 0.5f * sinf(ph * 6.2831853f);
+            int a = 30 + (int)(48.0f * k);
+            int cw = gfx_text_w(26, tag) + 40;
+            int cx2 = x + w / 2 - cw / 2;
+            gfx_round_a(cx2, y + 276, cw, 44, 22, col, a);
+            gfx_text_c(x + w / 2, y + 284, 26, tag, col);
+        }
     }
 
-    int need = games_needed(g);
+    /* 局数圆点 */
+    int need = game_games_needed(g);
     for (int k = 0; k < need; k++) {
-        int cx = x + 34 + k * 26;
-        int cy = y + h - 30;
-        fill_rect(cx, cy, 16, 16, (k < g->games[i]) ? accent : C_PANEL2);
+        int cx3 = x + 30 + k * 24;
+        int cy = y + h - 34;
+        gfx_round(cx3, cy, 14, 14, 7, (k < g->games[team]) ? accent : TH.panel2);
     }
+
+    if (serving) gfx_round(x + 26, y + h - 12, w - 52, 6, 3, TH.serve);
 }
 
-static void draw_overlay(const Game *g)
+static void draw_serve_bar(const Game *g)
 {
-    blend_rect(0, 0, W, H, C_BLACK, 140);
+    int srv, team, pw, px;
+    char b[128];
 
-    u32 col = (g->winner == 0) ? C_P1 : C_P2;
-    int cw = 900, ch = 360;
-    int cx = (W - cw) / 2, cy = 158;
+    if (g->phase != PH_PLAY) return;
 
-    fill_rect(cx, cy, cw, ch, C_PANEL);
-    fill_rect(cx, cy, cw, 6, col);
-    outline_rect(cx, cy, cw, ch, 2, C_PANEL2);
+    srv = game_serving_player(g);
+    team = game_team_of_player(srv);
+    snprintf(b, sizeof(b), T(STR_SERVE_FMT), g->name[srv]);
 
-    char buf[128];
+    pw = gfx_text_w(26, b) + 150;
+    px = (W - pw) / 2;
 
-    if (g->phase == PH_GAME) {
-        snprintf(buf, sizeof(buf), "第 %d 局结束", g->gameNo);
-        draw_text_center(W / 2, cy + 44, 52, buf, C_TEXT);
-        snprintf(buf, sizeof(buf), "%s 拿下本局", NAME[g->winner]);
-        draw_text_center(W / 2, cy + 140, 32, buf, col);
-        if (((g_frame / 30) & 1) == 0)
-            draw_text_center(W / 2, cy + 268, 22, "按 A 继续", C_TEXT);
-    } else {
-        draw_text_center(W / 2, cy + 44, 52, "比赛结束", C_TEXT);
-        snprintf(buf, sizeof(buf), "%s 获胜", NAME[g->winner]);
-        draw_text_center(W / 2, cy + 140, 32, buf, col);
-        snprintf(buf, sizeof(buf), "局数 %d - %d", g->games[0], g->games[1]);
-        draw_text_center(W / 2, cy + 200, 22, buf, C_MUTED);
-        draw_text_center(W / 2, cy + 268, 22, "− 重开    + 退出", C_TEXT);
-    }
-}
+    gfx_round(px, 500, pw, 56, 28, TH.panel);
+    gfx_round(px + 30, 520, 16, 16, 8, TH.serve);
+    gfx_text(px + 62, 512, 26, b, TH.serve);
 
-/* 音频自检条：把音频子系统的真实状态直接画在屏幕上，
-   这样"有没有声音"不用靠猜——能看到卡在哪一步 */
-static void draw_audio_status(void)
-{
-    char b[112];
-    int st = g_audio_stage;
-
-    if (st == 1 && g_audio_err == 0) {
-        snprintf(b, sizeof(b), "音频 %u kHz · 已播 %d 次",
-                 (unsigned)((g_rate + 500) / 1000), (int)g_audio_played);
-        draw_text(40, 676, 18, b, C_MUTED);
-    } else if (st == 1) {
-        snprintf(b, sizeof(b), "音频已开 但送数据被拒 0x%08X", g_audio_err);
-        draw_text(40, 676, 18, b, C_SERVE);
-    } else if (st == 0) {
-        draw_text(40, 676, 18, "音频 启动中", C_MUTED);
-    } else if (st == 5) {
-        draw_text(40, 676, 18, "音频线程没启动", C_SERVE);
-    } else {
-        snprintf(b, sizeof(b), "音频不可用 0x%08X 阶段 %d", g_audio_err, st);
-        draw_text(40, 676, 18, b, C_SERVE);
-        const char *h = "长按 R 从已装游戏进入";
-        draw_text(W - 40 - (int)(text_width_f(18, h) + 0.5f), 676, 18, h, C_MUTED);
-    }
-}
-
-static void draw(const Game *g)
-{
-    g_frame++;
-
-    fill_rect(0, 0, W, H, C_BG);
-
-    /* 顶栏 */
-    fill_rect(0, 0, W, 92, C_PANEL);
-    fill_rect(0, 92, W, 2, C_PANEL2);
-
-    draw_text(40, 18, 34, "乒乓球计分板", C_TEXT);
-    fill_rect(40, 78, 120, 4, C_P1);
-    fill_rect(164, 78, 60, 4, C_P2);
-
-    char buf[128];
-    const char *bo = (g->bestOf == 3) ? "三局两胜"
-                   : (g->bestOf == 7) ? "七局四胜" : "五局三胜";
-    snprintf(buf, sizeof(buf), "第 %d 局 · %s", g->gameNo, bo);
-    draw_text(W - 40 - (int)(text_width_f(22, buf) + 0.5f), 18, 22, buf, C_MUTED);
-
-    snprintf(buf, sizeof(buf), "%d 分制", g->target);
-    draw_text(W - 40 - (int)(text_width_f(22, buf) + 0.5f), 50, 22, buf, C_TEXT);
-
-    /* 两块计分面板 */
-    int srv = current_server(g);
-    int playing = (g->phase == PH_PLAY);
-    draw_panel(g, 0, 40, 110, 580, 384, playing && srv == 0);
-    draw_panel(g, 1, 660, 110, 580, 384, playing && srv == 1);
-
-    /* 发球提示 */
-    if (playing) {
-        const char *stxt = (srv == 0) ? "左方发球" : "右方发球";
-        int pw = (int)(text_width_f(26, stxt) + 0.5f) + 136;
-        int px = (W - pw) / 2;
-        fill_rect(px, 528, pw, 56, C_PANEL);
-        outline_rect(px, 528, pw, 56, 2, C_PANEL2);
-        fill_rect(px + 34, 549, 14, 14, C_SERVE);
-        draw_text(px + 68, 542, 26, stxt, C_SERVE);
-    }
-
-    /* 底部操作条 */
-    fill_rect(40, 612, W - 80, 2, C_PANEL2);
-    draw_text_center(W / 2, 632, 18,
-        "A / B 加分    X 撤销    Y 本局    − 重开    + 退出    ZL 试听音效", C_MUTED);
-
-    draw_audio_status();
-
-    if (g->phase != PH_PLAY) draw_overlay(g);
-
-    vib_tick();
+    if (g->mode == MODE_DOUBLE)
+        gfx_text_r(px + pw - 30, 516, 18, team == 0 ? T(STR_LEFT) : T(STR_RIGHT), TH.muted);
 }
 
 /* ------------------------------------------------------------------ */
-/*  入口                                                                */
+/*  绘制：结束/换边                                                     */
+/* ------------------------------------------------------------------ */
+
+static void draw_game_over(const Game *g)
+{
+    char b[128];
+    int cw = 880, ch = 372;
+    int cx = (W - cw) / 2, cy = 168;
+    u32 col = (g->gameWinner == 0) ? TH.p1 : TH.p2;
+    int remain, bw, fill;
+
+    gfx_rect_a(0, 0, W, H, TH.shadow, S.theme ? 70 : 150);
+    gfx_round(cx, cy, cw, ch, 24, TH.panel);
+    gfx_round(cx, cy, cw, 8, 4, col);
+
+    snprintf(b, sizeof(b), T(STR_GAME_END), g->gameNo);
+    gfx_text_c(W / 2, cy + 38, 50, b, TH.text);
+
+    snprintf(b, sizeof(b), "%s %s", disp_name(g, g->gameWinner), T(STR_TAKES_GAME));
+    gfx_text_c(W / 2, cy + 126, 30, b, col);
+
+    snprintf(b, sizeof(b), "%d - %d", g->s[0], g->s[1]);
+    gfx_text_c(W / 2, cy + 176, 26, b, TH.muted);
+
+    remain = 60 - (int)((now_ms() - g_break_at) / 1000);
+    if (remain < 0) remain = 0;
+    if (remain > 60) remain = 60;
+
+    gfx_text_c(W / 2 - 40, cy + 232, 24, T(STR_BREAK), TH.muted);
+    snprintf(b, sizeof(b), T(STR_SEC_FMT), remain);
+    gfx_text(W / 2 + 60, cy + 232, 24, b, remain <= 10 ? TH.serve : TH.text);
+
+    bw = 480;
+    gfx_round(cx + (cw - bw) / 2, cy + 274, bw, 8, 4, TH.panel2);
+    fill = bw * (60 - remain) / 60;
+    if (fill > 4) gfx_round(cx + (cw - bw) / 2, cy + 274, fill, 8, 4, col);
+
+    if (((g_frame / 30) & 1) == 0)
+        gfx_text_c(W / 2, cy + 312, 22, T(STR_PRESS_A), TH.text);
+}
+
+static void draw_match_over(const Game *g)
+{
+    char b[128];
+    int cw = 880, ch = 360;
+    int cx = (W - cw) / 2, cy = 168;
+    u32 col = (g->winner == 0) ? TH.p1 : TH.p2;
+
+    gfx_rect_a(0, 0, W, H, TH.shadow, S.theme ? 70 : 150);
+    gfx_round(cx, cy, cw, ch, 24, TH.panel);
+    gfx_round(cx, cy, cw, 8, 4, col);
+
+    gfx_text_c(W / 2, cy + 38, 50, T(STR_MATCH_END), TH.text);
+
+    snprintf(b, sizeof(b), "%s %s", disp_name(g, g->winner), T(STR_WINS));
+    gfx_text_c(W / 2, cy + 128, 34, b, col);
+
+    snprintf(b, sizeof(b), T(STR_GAMES_FMT), g->games[0], g->games[1]);
+    gfx_text_c(W / 2, cy + 190, 24, b, TH.muted);
+
+    if (g_msg_id >= 0)
+        gfx_text_c(W / 2, cy + 234, 20, T(g_msg_id),
+                   g_msg_id == STR_SAVED ? TH.muted : TH.serve);
+
+    gfx_text_c(W / 2, cy + 294, 22, T(STR_HINT_MATCH), TH.text);
+}
+
+static void draw_swap(void)
+{
+    int cw = 720, ch = 236;
+    int cx = (W - cw) / 2, cy = 226;
+
+    gfx_rect_a(0, 0, W, H, TH.shadow, S.theme ? 60 : 130);
+    gfx_round(cx, cy, cw, ch, 26, TH.panel);
+    gfx_round(cx, cy, cw, 8, 4, TH.serve);
+
+    gfx_text_c(W / 2, cy + 44, 54, T(STR_SWAP), TH.serve);
+    gfx_text(W / 2 - 160, cy + 136, 26, T(STR_LEFT), TH.p1);
+    gfx_text(W / 2 + 90, cy + 136, 26, T(STR_RIGHT), TH.p2);
+    gfx_text_c(W / 2, cy + 136, 30, "< >", TH.muted);
+    gfx_text_c(W / 2, cy + 186, 18, "A / B", TH.muted);
+}
+
+/* ------------------------------------------------------------------ */
+/*  绘制：比赛画面                                                      */
+/* ------------------------------------------------------------------ */
+
+static void draw_play(const Game *g)
+{
+    int srv = game_serving_team(g);
+    int playing = (g->phase == PH_PLAY);
+    int left = game_left_team(g);
+
+    gfx_clear(TH.bg);
+    draw_topbar(g);
+
+    draw_panel(g, left,     40, 106, 580, 370, playing && srv == left);
+    draw_panel(g, 1 - left, 660, 106, 580, 370, playing && srv != left);
+
+    draw_serve_bar(g);
+
+    if (g->flip) chip(40, 500, T(STR_SWAPPED), 16, TH.bg, TH.serve);
+
+    gfx_rect(40, 574, W - 80, 2, TH.panel2);
+    gfx_text_c(W / 2, 594, 18, T(STR_HINT_PLAY), TH.muted);
+
+    if (S.confirm && g_pend_team >= 0 && now_ms() - g_pend_at < 1500) {
+        int lft = team_left(g);
+        int x = (g_pend_team == lft) ? 40 : 660;
+        chip(x + 300, 110, T(STR_CONFIRM_HINT), 16, TH.bg, TH.serve);
+    }
+
+    status_badges();
+
+    if (g->phase == PH_GAME) draw_game_over(g);
+    else if (g->phase == PH_MATCH) draw_match_over(g);
+    else if (g->phase == PH_SWAP) draw_swap();
+}
+
+/* ------------------------------------------------------------------ */
+/*  绘制：设置页                                                        */
+/* ------------------------------------------------------------------ */
+
+enum {
+    R_MODE, R_BESTOF, R_TARGET, R_HANDI_L, R_HANDI_R,
+    R_NAME_L, R_NAME_R, R_NAME_L2, R_NAME_R2,
+    R_THEME, R_PALETTE, R_LANG, R_VOICE, R_CONFIRM, R_SWAPKEY, R_BURNIN,
+    R_START
+};
+
+static int rows_build(int *out)
+{
+    int n = 0;
+    out[n++] = R_MODE;
+    out[n++] = R_BESTOF;
+    out[n++] = R_TARGET;
+    out[n++] = R_HANDI_L;
+    out[n++] = R_HANDI_R;
+    out[n++] = R_NAME_L;
+    if (S.mode == MODE_DOUBLE) out[n++] = R_NAME_L2;
+    out[n++] = R_NAME_R;
+    if (S.mode == MODE_DOUBLE) out[n++] = R_NAME_R2;
+    out[n++] = R_THEME;
+    out[n++] = R_PALETTE;
+    out[n++] = R_LANG;
+    out[n++] = R_VOICE;
+    out[n++] = R_CONFIRM;
+    out[n++] = R_SWAPKEY;
+    out[n++] = R_BURNIN;
+    out[n++] = R_START;
+    return n;
+}
+
+static void row_adjust(int row, int dir)
+{
+    static const int bo[3] = { 3, 5, 7 };
+    int *np = NULL;
+
+    switch (row) {
+    case R_MODE:
+        S.mode = (S.mode == MODE_DOUBLE) ? MODE_SINGLE : MODE_DOUBLE;
+        break;
+    case R_BESTOF: {
+        int i = (S.bestOf == 3) ? 0 : (S.bestOf == 5 ? 1 : 2);
+        i = (i + dir + 3) % 3;
+        S.bestOf = bo[i];
+        break;
+    }
+    case R_TARGET:
+        S.target = (S.target == 11) ? 21 : 11;
+        break;
+    case R_HANDI_L:
+        S.handi[0] = (S.handi[0] + dir + 10) % 10;
+        break;
+    case R_HANDI_R:
+        S.handi[1] = (S.handi[1] + dir + 10) % 10;
+        break;
+    case R_NAME_L:  np = &S.nameIdx[0]; break;
+    case R_NAME_L2: np = &S.nameIdx[1]; break;
+    case R_NAME_R:  np = &S.nameIdx[S.mode == MODE_DOUBLE ? 2 : 1]; break;
+    case R_NAME_R2: np = &S.nameIdx[3]; break;
+    case R_THEME:
+        S.theme = S.theme ? 0 : 1;
+        break;
+    case R_PALETTE:
+        S.palette = (S.palette + dir + 3) % 3;
+        break;
+    case R_LANG:
+        S.lang = S.lang ? 0 : 1;
+        i18n_set(S.lang);
+        break;
+    case R_VOICE:
+        S.voiceMode = (S.voiceMode + dir + 3) % 3;
+        break;
+    case R_CONFIRM:
+        S.confirm = S.confirm ? 0 : 1;
+        break;
+    case R_SWAPKEY:
+        S.swapFollow = S.swapFollow ? 0 : 1;
+        break;
+    case R_BURNIN:
+        S.burnin = S.burnin ? 0 : 1;
+        break;
+    default:
+        break;
+    }
+
+    if (np) {
+        *np = (*np + dir + ROSTER_N) % ROSTER_N;
+    }
+    theme_apply();
+}
+
+static void row_label(int row, char *buf, int n)
+{
+    switch (row) {
+    case R_MODE:    snprintf(buf, (size_t)n, "%s", T(STR_MODE)); break;
+    case R_BESTOF:  snprintf(buf, (size_t)n, "%s", T(STR_BESTOF)); break;
+    case R_TARGET:  snprintf(buf, (size_t)n, "%s", T(STR_TARGET)); break;
+    case R_HANDI_L: snprintf(buf, (size_t)n, "%s · %s", T(STR_HANDICAP),
+                             ROSTER[S.nameIdx[0]]); break;
+    case R_HANDI_R: snprintf(buf, (size_t)n, "%s · %s", T(STR_HANDICAP),
+                             ROSTER[S.nameIdx[S.mode == MODE_DOUBLE ? 2 : 1]]); break;
+    case R_NAME_L:  snprintf(buf, (size_t)n, "%s", T(STR_NAME_L)); break;
+    case R_NAME_R:  snprintf(buf, (size_t)n, "%s", T(STR_NAME_R)); break;
+    case R_NAME_L2: snprintf(buf, (size_t)n, "%s", T(STR_NAME_L2)); break;
+    case R_NAME_R2: snprintf(buf, (size_t)n, "%s", T(STR_NAME_R2)); break;
+    case R_THEME:   snprintf(buf, (size_t)n, "%s", T(STR_THEME)); break;
+    case R_PALETTE: snprintf(buf, (size_t)n, "%s", T(STR_PALETTE)); break;
+    case R_LANG:    snprintf(buf, (size_t)n, "%s", T(STR_LANG)); break;
+    case R_VOICE:   snprintf(buf, (size_t)n, "%s", T(STR_VOICE)); break;
+    case R_CONFIRM: snprintf(buf, (size_t)n, "%s", T(STR_CONFIRM)); break;
+    case R_SWAPKEY: snprintf(buf, (size_t)n, "%s", T(STR_SWAPKEY)); break;
+    case R_BURNIN:  snprintf(buf, (size_t)n, "%s", T(STR_BURNIN)); break;
+    default:        snprintf(buf, (size_t)n, "%s", T(STR_START)); break;
+    }
+}
+
+static void row_value(int row, char *buf, int n)
+{
+    switch (row) {
+    case R_MODE:
+        snprintf(buf, (size_t)n, "%s", S.mode == MODE_DOUBLE ? T(STR_DOUBLE) : T(STR_SINGLE));
+        break;
+    case R_BESTOF: snprintf(buf, (size_t)n, "%d", S.bestOf); break;
+    case R_TARGET: snprintf(buf, (size_t)n, "%d", S.target); break;
+    case R_HANDI_L: snprintf(buf, (size_t)n, T(STR_HANDI_FMT), S.handi[0]); break;
+    case R_HANDI_R: snprintf(buf, (size_t)n, T(STR_HANDI_FMT), S.handi[1]); break;
+    case R_NAME_L:  snprintf(buf, (size_t)n, "%s", ROSTER[S.nameIdx[0]]); break;
+    case R_NAME_L2: snprintf(buf, (size_t)n, "%s", ROSTER[S.nameIdx[1]]); break;
+    case R_NAME_R:  snprintf(buf, (size_t)n, "%s",
+                             ROSTER[S.nameIdx[S.mode == MODE_DOUBLE ? 2 : 1]]); break;
+    case R_NAME_R2: snprintf(buf, (size_t)n, "%s", ROSTER[S.nameIdx[3]]); break;
+    case R_THEME:
+        snprintf(buf, (size_t)n, "%s", S.theme ? T(STR_LIGHT) : T(STR_DARK));
+        break;
+    case R_PALETTE:
+        snprintf(buf, (size_t)n, "%s", S.palette == 1 ? T(STR_PA_OG)
+                                    : S.palette == 2 ? T(STR_PA_PY) : T(STR_PA_RB));
+        break;
+    case R_LANG:
+        snprintf(buf, (size_t)n, "%s", S.lang ? T(STR_LANG_EN) : T(STR_LANG_CN));
+        break;
+    case R_VOICE:
+        snprintf(buf, (size_t)n, "%s", S.voiceMode == 0 ? T(STR_V_ALL)
+                                    : S.voiceMode == 1 ? T(STR_V_KEY) : T(STR_V_OFF));
+        break;
+    case R_CONFIRM:
+        snprintf(buf, (size_t)n, "%s", S.confirm ? T(STR_ON) : T(STR_OFF));
+        break;
+    case R_SWAPKEY:
+        snprintf(buf, (size_t)n, "%s", S.swapFollow ? T(STR_FOLLOW_PLAYER)
+                                                    : T(STR_FOLLOW_SCREEN));
+        break;
+    case R_BURNIN:
+        snprintf(buf, (size_t)n, "%s", S.burnin ? T(STR_ON) : T(STR_OFF));
+        break;
+    default:
+        buf[0] = 0;
+        break;
+    }
+}
+
+static void draw_setup(void)
+{
+    int rows[24];
+    int n = rows_build(rows);
+    int vis = 8;
+    char lb[96], vb[64];
+
+    gfx_clear(TH.bg);
+    gfx_rect(0, 0, W, 92, TH.panel);
+    gfx_rect(0, 92, W, 2, TH.panel2);
+    gfx_text(40, 12, 34, T(STR_SETUP), TH.text);
+    gfx_rect(40, 74, 116, 5, TH.p1);
+    gfx_rect(160, 74, 58, 5, TH.p2);
+
+    for (int i = g_row_top; i < n && i < g_row_top + vis; i++) {
+        int y = 118 + (i - g_row_top) * 58;
+        int row = rows[i];
+        int sel = (i == g_row);
+
+        if (row == R_START) {
+            gfx_round(60, y, W - 120, 50, 25, sel ? TH.p1 : TH.panel);
+            gfx_text_c(W / 2, y + 11, 26, T(STR_START), sel ? TH.bg : TH.text);
+            continue;
+        }
+
+        if (sel) {
+            gfx_round(60, y, W - 120, 50, 16, TH.panel);
+            gfx_round(60, y + 10, 6, 30, 3, TH.p1);
+        }
+
+        row_label(row, lb, sizeof(lb));
+        row_value(row, vb, sizeof(vb));
+
+        gfx_text(90, y + 10, 24, lb, sel ? TH.text : TH.muted);
+        gfx_text_r(W - 90, y + 10, 24, vb, sel ? TH.p1 : TH.muted);
+    }
+
+    gfx_rect(40, 600, W - 80, 2, TH.panel2);
+    gfx_text_c(W / 2, 620, 18, T(STR_HINT_SETUP), TH.muted);
+
+    status_badges();
+}
+
+/* ------------------------------------------------------------------ */
+/*  绘制：赛后统计                                                      */
+/* ------------------------------------------------------------------ */
+
+static void draw_curve(const Game *g, int x, int y, int w, int h)
+{
+    int maxS = g->target;
+    int px = x + 58, py = y + 56, pw = w - 96, ph = h - 104;
+    int lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+
+    gfx_round(x, y, w, h, 18, TH.panel);
+    gfx_text(x + 24, y + 16, 22, T(STR_SCORES), TH.muted);
+
+    for (int i = 0; i < g->curveLen; i++) {
+        if (g->curve[i].s0 > maxS) maxS = g->curve[i].s0;
+        if (g->curve[i].s1 > maxS) maxS = g->curve[i].s1;
+    }
+    maxS = ((maxS + 4) / 5) * 5;
+    if (maxS < 5) maxS = 5;
+
+    for (int k = 0; k <= 4; k++) {
+        int yy = py + ph - ph * k / 4;
+        char b[8];
+        gfx_rect(px, yy, pw, 1, TH.panel2);
+        snprintf(b, sizeof(b), "%d", maxS * k / 4);
+        gfx_text(px - 12 - gfx_text_w(16, b), yy - 9, 16, b, TH.muted);
+    }
+
+    for (int i = 1; i < g->curveLen; i++) {
+        if (g->curve[i].game != g->curve[i - 1].game) {
+            int xx = px + i * pw / (g->curveLen > 1 ? g->curveLen - 1 : 1);
+            for (int yy = py; yy < py + ph; yy += 9) gfx_rect(xx, yy, 1, 4, TH.panel2);
+        }
+    }
+
+    for (int i = 0; i < g->curveLen; i++) {
+        int xx = px + (g->curveLen > 1 ? i * pw / (g->curveLen - 1) : 0);
+        int y0 = py + ph - g->curve[i].s0 * ph / maxS;
+        int y1 = py + ph - g->curve[i].s1 * ph / maxS;
+        if (i) {
+            gfx_line(lx0, ly0, xx, y0, 3, TH.p1);
+            gfx_line(lx1, ly1, xx, y1, 3, TH.p2);
+        }
+        lx0 = xx; ly0 = y0; lx1 = xx; ly1 = y1;
+    }
+
+    {
+        int L = game_left_team(g);
+        gfx_rect(x + w - 262, y + 22, 14, 3, TH.p1);
+        gfx_text(x + w - 240, y + 14, 16, disp_name(g, L), TH.muted);
+        gfx_rect(x + w - 128, y + 22, 14, 3, TH.p2);
+        gfx_text(x + w - 106, y + 14, 16, disp_name(g, 1 - L), TH.muted);
+    }
+}
+
+static void draw_stats(const Game *g)
+{
+    char b[128];
+
+    gfx_clear(TH.bg);
+    gfx_rect(0, 0, W, 92, TH.panel);
+    gfx_rect(0, 92, W, 2, TH.panel2);
+    gfx_text(40, 12, 34, T(STR_STATS), TH.text);
+    gfx_rect(40, 74, 116, 5, TH.p1);
+    gfx_rect(160, 74, 58, 5, TH.p2);
+
+    gfx_round(40, 118, 470, 176, 18, TH.panel);
+    snprintf(b, sizeof(b), "%d - %d", g->games[0], g->games[1]);
+    gfx_text_c(275, 140, 62, b, TH.text);
+    if (g->winner >= 0) {
+        snprintf(b, sizeof(b), "%s %s", disp_name(g, g->winner), T(STR_WINS));
+        gfx_text_c(275, 226, 24, b, g->winner == 0 ? TH.p1 : TH.p2);
+    }
+    snprintf(b, sizeof(b), T(STR_TOTAL_FMT), g->curveLen > 0 ? g->curveLen - 1 : 0);
+    gfx_text_c(275, 260, 18, b, TH.muted);
+
+    gfx_round(40, 312, 470, 254, 18, TH.panel);
+    gfx_text(64, 328, 20, T(STR_SCORES), TH.muted);
+    for (int i = 0; i < g->gsCount && i < 7; i++) {
+        snprintf(b, sizeof(b), "%d", i + 1);
+        gfx_text(64, 372 + i * 26, 18, b, TH.muted);
+        snprintf(b, sizeof(b), "%d - %d", g->gs[i][0], g->gs[i][1]);
+        gfx_text(104, 372 + i * 26, 18, b, g->gs[i][0] > g->gs[i][1] ? TH.p1 : TH.p2);
+    }
+
+    draw_curve(g, 540, 118, 700, 448);
+
+    gfx_rect(40, 600, W - 80, 2, TH.panel2);
+    if (g_msg_id >= 0)
+        gfx_text_c(W / 2, 610, 18, T(g_msg_id), g_msg_id == STR_SAVED ? TH.muted : TH.serve);
+    gfx_text_c(W / 2, 650, 20, T(STR_HINT_STATS), TH.text);
+
+    status_badges();
+}
+
+/* ------------------------------------------------------------------ */
+/*  逻辑：开赛 / 记分 / 播报                                            */
+/* ------------------------------------------------------------------ */
+
+static void save_match(void)
+{
+    char ts[40], games[192], row[560];
+    int n = 0;
+
+    games[0] = 0;
+    for (int i = 0; i < G.gsCount; i++) {
+        int k = snprintf(games + n, sizeof(games) - (size_t)n, "%s%d-%d",
+                         i ? " " : "", G.gs[i][0], G.gs[i][1]);
+        if (k > 0) n += k;
+        if (n >= (int)sizeof(games) - 16) break;
+    }
+
+    data_timestamp(ts, sizeof(ts));
+    snprintf(row, sizeof(row), "%s,%s,%d,%d,%d,%d,%s,%s,\"%s\",%d-%d,%s,%d",
+             ts,
+             G.mode == MODE_DOUBLE ? T(STR_DOUBLE) : T(STR_SINGLE),
+             G.bestOf, G.target, G.handicap[0], G.handicap[1],
+             disp_name(&G, 0), disp_name(&G, 1),
+             games,
+             G.games[0], G.games[1],
+             G.winner >= 0 ? disp_name(&G, G.winner) : "-",
+             G.curveLen > 0 ? G.curveLen - 1 : 0);
+
+    g_saved = data_append("时间,模式,局数,分制,让分左,让分右,左方,右方,各局比分,局分,胜者,总得分", row);
+    g_msg_id = g_saved ? STR_SAVED : STR_NOSD;
+}
+
+static void start_match(void)
+{
+    memset(&G, 0, sizeof(G));
+    G.mode = S.mode;
+    G.bestOf = S.bestOf;
+    G.target = S.target;
+    G.handicap[0] = S.handi[0];
+    G.handicap[1] = S.handi[1];
+    G.name[0] = ROSTER[S.nameIdx[0] % ROSTER_N];
+    G.name[1] = ROSTER[S.nameIdx[1] % ROSTER_N];
+    G.name[2] = ROSTER[S.nameIdx[2] % ROSTER_N];
+    G.name[3] = ROSTER[S.nameIdx[3] % ROSTER_N];
+
+    game_reset(&G);
+
+    g_screen = SCR_PLAY;
+    g_pend_team = -1;
+    g_msg_id = -1;
+    g_saved = 0;
+    g_last_point = 0;
+    g_break_at = now_ms();
+    g_tick_sec = 99;
+
+    audio_clear();
+    audio_speak(VC_START);
+}
+
+static void announce(GameEvent ev, int team)
+{
+    switch (ev) {
+    case EV_POINT:
+        audio_sfx(team == 0 ? SFX_L : SFX_R);
+        vib_pulse(0.45f, 130);
+        if (S.voiceMode == 0 && !audio_busy())
+            audio_speak_score(G.s[0], G.s[1]);
+        break;
+
+    case EV_GAME_POINT:
+        audio_sfx(SFX_GP);
+        vib_pulse(0.55f, 200);
+        if (S.voiceMode != 2) {
+            audio_speak_score(G.s[0], G.s[1]);
+            audio_speak(team == 0 ? VC_L_GP : VC_R_GP);
+        }
+        break;
+
+    case EV_MATCH_POINT:
+        audio_sfx(SFX_MP);
+        vib_pulse(0.6f, 260);
+        if (S.voiceMode != 2) {
+            audio_speak_score(G.s[0], G.s[1]);
+            audio_speak(team == 0 ? VC_L_MP : VC_R_MP);
+        }
+        break;
+
+    case EV_GAME_END: {
+        int gi;
+        audio_sfx(SFX_GAME);
+        vib_pulse(0.7f, 420);
+        if (S.voiceMode != 2) {
+            gi = G.gameNo - 1;
+            if (gi < 0) gi = 0;
+            if (gi > 6) gi = 6;
+            audio_clear();
+            audio_speak(VC_G1 + gi);
+            audio_speak_score(G.s[0], G.s[1]);
+        }
+        break;
+    }
+
+    case EV_MATCH_END:
+        audio_sfx(SFX_MATCH);
+        vib_pulse(0.9f, 700);
+        audio_clear();
+        audio_speak(VC_MATCH);
+        audio_speak(G.winner == 0 ? VC_L_WIN : VC_R_WIN);
+        save_match();
+        break;
+
+    case EV_SWAP_5:
+        audio_sfx(SFX_SWAP);
+        vib_pulse(0.5f, 200);
+        audio_clear();
+        audio_speak(VC_SWAP);
+        g_swap_at = now_ms();
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void commit_point(int team)
+{
+    GameEvent ev;
+
+    g_last_point = now_ms();
+    g_pend_team = -1;
+
+    ev = game_add_point(&G, team);
+    announce(ev, team);
+
+    if (G.phase == PH_GAME) {
+        g_break_at = now_ms();
+        g_tick_sec = 60;
+    }
+}
+
+static void try_point(int team)
+{
+    if (G.phase != PH_PLAY) return;
+
+    if (S.confirm) {
+        if (g_pend_team == team && now_ms() - g_pend_at < 1500) {
+            commit_point(team);
+        } else {
+            g_pend_team = team;
+            g_pend_at = now_ms();
+            audio_sfx(SFX_NAV);
+        }
+        return;
+    }
+    commit_point(team);
+}
+
+static void do_undo(void)
+{
+    if (G.phase == PH_MATCH) return;
+    game_undo(&G);
+    g_pend_team = -1;
+    audio_sfx(SFX_NAV);
+}
+
+static void do_next_game(void)
+{
+    game_next_game(&G);
+    g_swap_at = now_ms();
+    audio_sfx(SFX_SWAP);
+    if (S.voiceMode != 2) {
+        audio_clear();
+        audio_speak(VC_SWAP);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  逻辑：界面输入                                                      */
+/* ------------------------------------------------------------------ */
+
+static void setup_update(u64 k, PadState *pad)
+{
+    int rows[24];
+    int n = rows_build(rows);
+    int vis = 8;
+    int d = nav_dir(pad);
+    int a = adj_dir(pad);
+
+    if (d) {
+        g_row += d;
+        if (g_row < 0) g_row = n - 1;
+        if (g_row >= n) g_row = 0;
+        audio_sfx(SFX_NAV);
+    }
+
+    if (g_row >= n) g_row = n - 1;
+    if (g_row < 0) g_row = 0;
+
+    if (a && rows[g_row] != R_START) {
+        row_adjust(rows[g_row], a);
+        audio_sfx(SFX_SET);
+    }
+
+    if (k & HidNpadButton_A) {
+        if (rows[g_row] == R_START) {
+            audio_sfx(SFX_SET);
+            start_match();
+        } else {
+            row_adjust(rows[g_row], +1);
+            audio_sfx(SFX_SET);
+        }
+    }
+    if (k & HidNpadButton_B) {
+        if (rows[g_row] != R_START) {
+            row_adjust(rows[g_row], -1);
+            audio_sfx(SFX_NAV);
+        }
+    }
+
+    if (g_row < g_row_top) g_row_top = g_row;
+    if (g_row >= g_row_top + vis) g_row_top = g_row - vis + 1;
+    if (g_row_top > n - vis) g_row_top = n - vis;
+    if (g_row_top < 0) g_row_top = 0;
+}
+
+static void play_update(u64 k, PadState *pad)
+{
+    (void)pad;
+
+    if (G.phase == PH_SWAP) {
+        if (now_ms() - g_swap_at >= 1300) {
+            game_finish_swap(&G);
+            if (S.voiceMode != 2)
+                audio_speak(game_serving_team(&G) == 0 ? VC_L_SERVE : VC_R_SERVE);
+        }
+        if (k & HidNpadButton_X) do_undo();
+        return;
+    }
+
+    if (G.phase == PH_PLAY) {
+        if (now_ms() - g_last_point > 90) {
+            if (k & HidNpadButton_A) try_point(team_left(&G));
+            else if (k & HidNpadButton_B) try_point(team_right(&G));
+        }
+    } else if (G.phase == PH_GAME) {
+        int remain;
+        if (k & (HidNpadButton_A | HidNpadButton_B)) {
+            do_next_game();
+            return;
+        }
+        remain = 60 - (int)((now_ms() - g_break_at) / 1000);
+        if (remain < 0) remain = 0;
+        if (remain != g_tick_sec) {
+            g_tick_sec = remain;
+            if (remain > 0 && remain <= 10) audio_sfx(SFX_TICK);
+            else if (remain == 0) audio_sfx(SFX_GP);
+        }
+    } else if (G.phase == PH_MATCH) {
+        if (k & HidNpadButton_Y) {
+            g_screen = SCR_STATS;
+            audio_sfx(SFX_NAV);
+            return;
+        }
+    }
+
+    if (k & HidNpadButton_X) do_undo();
+    if ((k & HidNpadButton_Y) && G.phase == PH_PLAY) {
+        game_reset_points(&G);
+        audio_sfx(SFX_NAV);
+    }
+    if (k & HidNpadButton_Minus) start_match();
+    if (k & HidNpadButton_ZL) audio_sfx(SFX_GP);
+    if (k & HidNpadButton_ZR) audio_speak(VC_START);
+}
+
+static void stats_update(u64 k)
+{
+    if (k & HidNpadButton_B) {
+        g_screen = SCR_SETUP;
+        audio_sfx(SFX_NAV);
+    }
+    if (k & HidNpadButton_A) start_match();
+    if (k & HidNpadButton_X) {
+        if (!g_saved) save_match();
+        else g_msg_id = STR_SAVED;
+        audio_sfx(SFX_SET);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  触屏                                                               */
+/* ------------------------------------------------------------------ */
+
+static void touch_tap(int x, int y)
+{
+    (void)y;
+
+    if (g_screen == SCR_PLAY) {
+        if (G.phase == PH_GAME) { do_next_game(); return; }
+        if (G.phase != PH_PLAY) return;
+        if (x < W / 2) try_point(team_left(&G));
+        else           try_point(team_right(&G));
+    } else if (g_screen == SCR_STATS) {
+        g_screen = SCR_SETUP;
+        audio_sfx(SFX_NAV);
+    }
+}
+
+static void touch_poll(void)
+{
+    static int prev = 0, sx = 0, sy = 0, moved = 0;
+    HidTouchScreenState st;
+
+    memset(&st, 0, sizeof(st));
+    if (hidGetTouchScreenStates(&st, 1) < 1) return;
+
+    if (st.count > 0) {
+        int x = (int)st.touches[0].x, y = (int)st.touches[0].y;
+        if (!prev) { sx = x; sy = y; moved = 0; }
+        else if (abs(x - sx) > 40 || abs(y - sy) > 40) moved = 1;
+        prev = st.count;
+    } else if (prev) {
+        prev = 0;
+        if (!moved) {
+            int dx = sx, dy = sy;
+            int sc = gfx_scale();
+            if (sc != 1000) { dx = sx * 1000 / sc; dy = sy * 1000 / sc; }
+            touch_tap(dx, dy);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  防烧屏 / 显示模式                                                    */
+/* ------------------------------------------------------------------ */
+
+static void apply_burnin(void)
+{
+    static const int ox[4] = { 0, 2, -2, 1 };
+    static const int oy[4] = { 0, 1, -1, -2 };
+    int ph;
+
+    if (!S.burnin) { gfx_set_shift(0, 0); return; }
+    ph = (int)((now_ms() / 45000ULL) % 4);
+    gfx_set_shift(ox[ph], oy[ph]);
+}
+
+static void check_mode(NWindow *win, Framebuffer *fb)
+{
+    int docked = (appletGetOperationMode() == AppletOperationMode_Console);
+    int want_w = docked ? 1920 : 1280;
+    int want_h = docked ? 1080 : 720;
+
+    if (want_w == g_fb_w) return;
+
+    framebufferClose(fb);
+    nwindowSetDimensions(win, (u32)want_w, (u32)want_h);
+    if (R_SUCCEEDED(framebufferCreate(fb, win, want_w, want_h, PIXEL_FORMAT_RGBA_8888, 2))) {
+        g_fb_w = want_w;
+        g_fb_h = want_h;
+    } else {
+        nwindowSetDimensions(win, 1280, 720);
+        if (R_FAILED(framebufferCreate(fb, win, 1280, 720, PIXEL_FORMAT_RGBA_8888, 2)))
+            return;
+        g_fb_w = 1280;
+        g_fb_h = 720;
+    }
+    framebufferMakeLinear(fb);
+}
+
+/* ------------------------------------------------------------------ */
+/*  入口                                                               */
 /* ------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
 {
+    NWindow *win;
+    Framebuffer fb;
+
     (void)argc; (void)argv;
 
-    NWindow *win = nwindowGetDefault();
-    Framebuffer fb;
-    if (R_FAILED(framebufferCreate(&fb, win, W, H, PIXEL_FORMAT_RGBA_8888, 2)))
-        return 1;
+    settings_defaults();
+    i18n_set(S.lang);
+    theme_apply();
+
+    win = nwindowGetDefault();
+    g_fb_w = (appletGetOperationMode() == AppletOperationMode_Console) ? 1920 : 1280;
+    g_fb_h = (g_fb_w == 1920) ? 1080 : 720;
+
+    nwindowSetDimensions(win, (u32)g_fb_w, (u32)g_fb_h);
+    if (R_FAILED(framebufferCreate(&fb, win, g_fb_w, g_fb_h, PIXEL_FORMAT_RGBA_8888, 2))) {
+        g_fb_w = 1280;
+        g_fb_h = 720;
+        nwindowSetDimensions(win, 1280, 720);
+        if (R_FAILED(framebufferCreate(&fb, win, 1280, 720, PIXEL_FORMAT_RGBA_8888, 2)))
+            return 1;
+    }
     framebufferMakeLinear(&fb);
 
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    PadState pad;
-    padInitializeDefault(&pad);
+    appletSetFocusHandlingMode(AppletFocusHandlingMode_NoSuspend);
 
+    input_init();
+    g_was_conn = padIsConnected(&g_pad) ? 1 : 0;
     vib_init();
-
-    /* 页对齐的独立栈：threadCreate 对栈有对齐要求，用 malloc 的 16 字节对齐
-       在部分环境下会让线程创建失败（那就会一声不响地没有音频） */
-    g_astack = (u8 *)memalign(0x1000, 0x10000);
-    if (g_astack &&
-        R_SUCCEEDED(threadCreate(&g_ath, audio_thread, NULL, g_astack, 0x10000, 0x2C, -2)) &&
-        R_SUCCEEDED(threadStart(&g_ath))) {
-        g_ath_started = 1;
-    } else {
-        g_audio_stage = 5;
-    }
-
-    Game g;
-    memset(&g, 0, sizeof(g));
-    g.bestOf = 5;
-    reset_match(&g);
-    voice_enqueue(VC_START);
+    hidInitializeTouchScreen();
+    audio_start();
 
     while (appletMainLoop()) {
-        padUpdate(&pad);
-        u64 k = padGetButtonsDown(&pad);
+        u32 stride = 0;
+        u32 *buf;
+        u64 k;
+
+        padUpdate(&g_pad);
+        k = padGetButtonsDown(&g_pad);
 
         if (k & HidNpadButton_Plus) break;
 
-        int phase0 = g.phase;
-
-        if (phase0 == PH_PLAY) {
-            if (k & HidNpadButton_A)      add_point(&g, 0);
-            else if (k & HidNpadButton_B) add_point(&g, 1);
-        } else if (phase0 == PH_GAME) {
-            if (k & (HidNpadButton_A | HidNpadButton_B)) next_game(&g);
+        if ((g_frame & 31) == 0) {
+            check_mode(win, &fb);
+            input_recover();
         }
 
-        if (k & HidNpadButton_X) undo(&g);
-        if (k & HidNpadButton_Y) reset_points(&g);
-        if (k & HidNpadButton_ZL) g_sfx_req = SFX_GP;        /* 试听音效 */
-        if (k & HidNpadButton_ZR) voice_enqueue(VC_START);   /* 试听语音 */
-        if (k & HidNpadButton_L) cycle_best_of(&g, -1);
-        if (k & HidNpadButton_R) cycle_best_of(&g, +1);
-        if (k & HidNpadButton_Minus) {
-            int bo = g.bestOf;
-            reset_match(&g);
-            g.bestOf = bo;
-            voice_enqueue(VC_START);
+        if (g_screen == SCR_SETUP)      setup_update(k, &g_pad);
+        else if (g_screen == SCR_PLAY)  play_update(k, &g_pad);
+        else                            stats_update(k);
+
+        touch_poll();
+        apply_burnin();
+        vib_tick();
+
+        buf = (u32 *)framebufferBegin(&fb, &stride);
+        gfx_set_target(buf, (int)stride / 4, g_fb_w, g_fb_h);
+
+        switch (g_screen) {
+        case SCR_SETUP: draw_setup(); break;
+        case SCR_PLAY:  draw_play(&G); break;
+        default:        draw_stats(&G); break;
         }
 
-        u32 stride_bytes = 0;
-        u32 *fbuf = (u32 *)framebufferBegin(&fb, &stride_bytes);
-        g_fb = fbuf;
-        g_stride = stride_bytes / sizeof(u32);
-        draw(&g);
         framebufferEnd(&fb);
+        g_frame++;
     }
 
-    g_audio_run = 0;
-    if (g_ath_started) {
-        threadWaitForExit(&g_ath);
-        threadClose(&g_ath);
-    }
-    if (g_astack) free(g_astack);
-
+    audio_shutdown();
+    data_unmount();
     framebufferClose(&fb);
     return 0;
 }
