@@ -83,7 +83,7 @@ static int g_edit_slot = 0;      /* 正在编辑 names[] 的哪个槽 */
 static char g_edit_name[NAME_MAX];
 static char g_py[16];            /* 当前拼音缓冲（小写字母） */
 static int g_py_len = 0;
-static int g_py_cursor = 0;      /* 字母盘光标 0..25 */
+static int g_py_row = 0, g_py_col = 0;  /* QWERTY 键盘光标 */
 static int g_cand_page = 0;
 static int g_cand_sel = 0;
 static int g_edit_mode = 0;      /* 0 输拼音  1 选汉字 */
@@ -801,7 +801,26 @@ static void row_value(int row, char *buf, int n)
 /*  拼音姓名编辑器                                                      */
 /* ------------------------------------------------------------------ */
 
-#define CAND_PER_PAGE 12
+#define CAND_PER_PAGE 8
+
+/* QWERTY 键盘：三行 + 功能键，坐标均为 1280×720 设计空间 */
+static const char *PY_ROWS[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
+#define PY_KEY_W      104
+#define PY_KEY_H      62
+#define PY_KEY_GAP    12
+#define PY_ROW_Y0     378
+#define PY_ROW_STEP   70
+#define PY_CAND_X0    140
+#define PY_CAND_Y0    306
+#define PY_CAND_W     120
+#define PY_CAND_H     48
+#define PY_CAND_GAP   12
+#define PY_CAND_STEP  (PY_CAND_W + PY_CAND_GAP)
+#define PY_FUNC_Y0    594
+#define PY_FUNC_H     56
+static const int PY_FUNC_X[5] = { 191, 403, 565, 727, 889 };
+static const int PY_FUNC_W[5] = { 200, 150, 150, 150, 200 };
+static const char *PY_FUNC_LABEL[5] = { "← 退格", "清空", "候选", "删字", "完成" };
 
 static const char *py_lookup(const char *syl)
 {
@@ -823,13 +842,122 @@ static void cand_at(const char *chars, int idx, char out[4])
     }
 }
 
+static int utf8_len(const char *s) { return (int)strlen(s) / 3; }
+
+static int py_row_len(int row) { return (int)strlen(PY_ROWS[row]); }
+static int py_row_x(int row)
+{
+    int len = py_row_len(row);
+    return (W - (len * PY_KEY_W + (len - 1) * PY_KEY_GAP)) / 2;
+}
+
+static int cand_pages(int ncand)
+{
+    int p = (ncand + CAND_PER_PAGE - 1) / CAND_PER_PAGE;
+    return p < 1 ? 1 : p;
+}
+
+static void cand_clamp(int ncand)
+{
+    int pages = cand_pages(ncand);
+    if (g_cand_page < 0) g_cand_page = 0;
+    if (g_cand_page >= pages) g_cand_page = pages - 1;
+    int onpage = ncand - g_cand_page * CAND_PER_PAGE;
+    if (onpage < 1) onpage = 1;
+    if (g_cand_sel < 0) g_cand_sel = 0;
+    if (g_cand_sel >= onpage) g_cand_sel = onpage - 1;
+}
+
+static void name_py_changed(void)
+{
+    if (g_py_len <= 0) {
+        g_edit_mode = 0;
+    } else {
+        const char *c = py_lookup(g_py);
+        int n = c ? (int)strlen(c) / 3 : 0;
+        if (n <= 0 && g_edit_mode) g_edit_mode = 0;
+        cand_clamp(n);
+    }
+    g_cand_page = 0; g_cand_sel = 0;
+}
+
+static void name_py_backspace(void)
+{
+    if (g_py_len > 0) g_py[--g_py_len] = 0;
+    name_py_changed();
+    audio_sfx(SFX_NAV);
+}
+
+static void name_py_clear(void)
+{
+    g_py_len = 0; g_py[0] = 0;
+    name_py_changed();
+    audio_sfx(SFX_NAV);
+}
+
+static void name_del_char(void)
+{
+    int n = utf8_len(g_edit_name);
+    if (n > 0) g_edit_name[(n - 1) * 3] = 0;
+    audio_sfx(SFX_NAV);
+}
+
+static void name_cand_toggle(void)
+{
+    const char *c = g_py_len ? py_lookup(g_py) : NULL;
+    int n = c ? (int)strlen(c) / 3 : 0;
+    if (n <= 0) {
+        g_edit_mode = 0;
+        audio_sfx(SFX_GP);
+        return;
+    }
+    if (g_edit_mode == 0) {
+        g_edit_mode = 1; g_cand_page = 0; g_cand_sel = 0;
+    } else {
+        g_edit_mode = 0;
+    }
+    audio_sfx(SFX_NAV);
+}
+
+static void name_cand_page(int dir)
+{
+    const char *c = g_py_len ? py_lookup(g_py) : NULL;
+    int n = c ? (int)strlen(c) / 3 : 0;
+    int pages = cand_pages(n);
+    if (n <= 0) { audio_sfx(SFX_GP); return; }
+    g_cand_page += dir;
+    if (g_cand_page < 0) g_cand_page = pages - 1;
+    if (g_cand_page >= pages) g_cand_page = 0;
+    g_cand_sel = 0;
+    audio_sfx(SFX_NAV);
+}
+
+static void name_pick_candidate(void)
+{
+    const char *c = g_py_len ? py_lookup(g_py) : NULL;
+    int n = c ? (int)strlen(c) / 3 : 0;
+    cand_clamp(n);
+    int ci = g_cand_page * CAND_PER_PAGE + g_cand_sel;
+    if (ci >= n || utf8_len(g_edit_name) >= NAME_MAX / 3 - 1) {
+        audio_sfx(SFX_GP);
+        return;
+    }
+    char one[4]; cand_at(c, ci, one);
+    strcat(g_edit_name, one);
+    g_py_len = 0; g_py[0] = 0;      /* 选完清空拼音，继续下一个字 */
+    g_edit_mode = 0;
+    g_py_row = 0; g_py_col = 0;
+    g_cand_page = 0; g_cand_sel = 0;
+    audio_sfx(SFX_SET);
+}
+
 static void name_editor_open(int slot)
 {
     g_edit_slot = slot;
     strncpy(g_edit_name, S.names[slot], NAME_MAX - 1);
     g_edit_name[NAME_MAX - 1] = 0;
     g_py_len = 0; g_py[0] = 0;
-    g_py_cursor = 0;
+    g_py_row = 0; g_py_col = 0;
     g_cand_page = 0; g_cand_sel = 0;
     g_edit_mode = 0;
     g_screen = SCR_NAME;
@@ -845,14 +973,12 @@ static void name_editor_done(void)
     audio_sfx(SFX_SET);
 }
 
-static int utf8_len(const char *s) { return (int)strlen(s) / 3; }
-
 static void draw_name_editor(void)
 {
-    const char *alphabet = "abcdefghijklmnopqrstuvwxyz";
     const char *cands = g_py_len ? py_lookup(g_py) : NULL;
-    char b[128];
+    char b[64];
     int ncand = cands ? (int)strlen(cands) / 3 : 0;
+    cand_clamp(ncand);
 
     gfx_clear(TH.bg);
     gfx_rect(0, 0, W, 92, TH.panel);
@@ -865,104 +991,191 @@ static void draw_name_editor(void)
     gfx_text(64, 156, 44, g_edit_name[0] ? g_edit_name : "_", TH.text);
 
     /* 拼音缓冲行 */
-    gfx_round(40, 226, W - 80, 62, 14, TH.panel2);
-    gfx_text(64, 236, 20, T(STR_PINYIN), TH.muted);
+    gfx_round(40, 218, W - 80, 58, 14, TH.panel2);
+    gfx_text(64, 228, 20, T(STR_PINYIN), TH.muted);
     snprintf(b, sizeof(b), "%s|", g_py);
-    gfx_text(220, 234, 30, b, TH.serve);
+    gfx_text(220, 226, 30, b, TH.serve);
+    gfx_text(64, 282, 18, T(STR_PY_HINT), TH.muted);
 
-    if (g_edit_mode == 0) {
-        /* 字母盘 26 键，6 列 */
-        int cols = 6, cw = 150, ch = 54, x0 = 70, y0 = 322;
-        gfx_text(64, 288, 18, T(STR_PY_HINT), TH.muted);
-        for (int i = 0; i < 26; i++) {
-            int cx = x0 + (i % cols) * cw;
-            int cy = y0 + (i / cols) * ch;
-            int sel = (i == g_py_cursor);
-            gfx_round(cx, cy, cw - 12, ch - 8, 10, sel ? TH.p1 : TH.panel);
-            {
-                char one[2] = { alphabet[i], 0 };
-                gfx_text_c(cx + (cw - 12) / 2, cy + 8, 28, one, sel ? TH.bg : TH.text);
-            }
-        }
+    /* 候选字条：常驻 */
+    gfx_round(40, 300, W - 80, 60, 12, TH.panel2);
+    gfx_text(56, 322, 18, "候选", TH.muted);
+    if (ncand <= 0) {
+        gfx_text_c(700, 322, 22, T(STR_NO_CAND), TH.serve);
     } else {
-        /* 候选字网格 4 列 × 3 行，ZL/ZR 翻页 */
-        int cols = 4, cw = 270, ch = 74, x0 = 80, y0 = 322;
-        int pages = (ncand + CAND_PER_PAGE - 1) / CAND_PER_PAGE;
-        if (pages < 1) pages = 1;
-        if (g_cand_page >= pages) g_cand_page = pages - 1;
-        snprintf(b, sizeof(b), "%d/%d", g_cand_page + 1, pages);
-        gfx_text_r(W - 70, 288, 20, b, TH.muted);
-        if (!ncand) gfx_text(80, 420, 24, T(STR_NO_CAND), TH.serve);
         for (int k = 0; k < CAND_PER_PAGE; k++) {
             int ci = g_cand_page * CAND_PER_PAGE + k;
             if (ci >= ncand) break;
-            int cx = x0 + (k % cols) * cw;
-            int cy = y0 + (k / cols) * ch;
-            int sel = (k == g_cand_sel);
-            gfx_round(cx, cy, cw - 16, ch - 10, 10, sel ? TH.p1 : TH.panel);
+            int cx = PY_CAND_X0 + k * PY_CAND_STEP;
+            int sel = (g_edit_mode == 1 && k == g_cand_sel);
+            gfx_round(cx, PY_CAND_Y0, PY_CAND_W, PY_CAND_H, 10, sel ? TH.serve : TH.panel);
             char one[4]; cand_at(cands, ci, one);
-            gfx_text_c(cx + (cw - 16) / 2, cy + 8, 34, one, sel ? TH.bg : TH.text);
+            gfx_text_c(cx + PY_CAND_W / 2, PY_CAND_Y0 + 10, 28, one, sel ? TH.bg : TH.text);
+        }
+    }
+    snprintf(b, sizeof(b), "%d/%d", g_cand_page + 1, cand_pages(ncand));
+    gfx_text_r(1240, 322, 18, b, TH.muted);
+
+    /* QWERTY 键盘：三行，选字模式下不显示字母高亮 */
+    for (int r = 0; r < 3; r++) {
+        int len = py_row_len(r);
+        int rx = py_row_x(r);
+        int ry = PY_ROW_Y0 + r * PY_ROW_STEP;
+        for (int c = 0; c < len; c++) {
+            int kx = rx + c * (PY_KEY_W + PY_KEY_GAP);
+            int sel = (g_edit_mode == 0 && r == g_py_row && c == g_py_col);
+            char one[2] = { PY_ROWS[r][c], 0 };
+            gfx_round(kx, ry, PY_KEY_W, PY_KEY_H, 12, TH.panel2);
+            gfx_round(kx + 2, ry + 2, PY_KEY_W - 4, PY_KEY_H - 6, 10, sel ? TH.p1 : TH.panel);
+            gfx_text_c(kx + PY_KEY_W / 2, ry + 12, 28, one, sel ? TH.bg : TH.text);
         }
     }
 
-    gfx_rect(40, 600, W - 80, 2, TH.panel2);
-    gfx_text_c(W / 2, 622, 18,
+    /* 功能键：触屏也可直接点 */
+    for (int i = 0; i < 5; i++) {
+        int sel = (i == 2 && g_edit_mode == 1);
+        gfx_round(PY_FUNC_X[i], PY_FUNC_Y0, PY_FUNC_W[i], PY_FUNC_H, 12, TH.panel2);
+        gfx_round(PY_FUNC_X[i] + 2, PY_FUNC_Y0 + 2, PY_FUNC_W[i] - 4, PY_FUNC_H - 6, 10,
+                  sel ? TH.p1 : TH.panel);
+        gfx_text_c(PY_FUNC_X[i] + PY_FUNC_W[i] / 2, PY_FUNC_Y0 + 16, 24,
+                   PY_FUNC_LABEL[i], sel ? TH.bg : TH.text);
+    }
+
+    gfx_rect(40, 668, W - 80, 2, TH.panel2);
+    gfx_text_c(W / 2, 680, 16,
                g_edit_mode == 0 ? T(STR_HINT_PY) : T(STR_HINT_CAND), TH.muted);
-    gfx_text_c(W / 2, 656, 18, T(STR_HINT_PY_DONE), TH.muted);
+    gfx_text_c(W / 2, 702, 16, T(STR_HINT_PY_DONE), TH.muted);
 }
 
 static void name_editor_update(u64 k, PadState *pad)
 {
-    const char *alphabet = "abcdefghijklmnopqrstuvwxyz";
     const char *cands = g_py_len ? py_lookup(g_py) : NULL;
     int ncand = cands ? (int)strlen(cands) / 3 : 0;
     int d = nav_dir(pad);
     int a = adj_dir(pad);
 
     if (g_edit_mode == 0) {
-        /* 字母盘：上下左右移动光标 */
-        if (d) { g_py_cursor += d * 6; if (g_py_cursor < 0) g_py_cursor = 0; if (g_py_cursor > 25) g_py_cursor = 25; audio_sfx(SFX_NAV); }
-        if (a) { g_py_cursor += a; if (g_py_cursor < 0) g_py_cursor = 0; if (g_py_cursor > 25) g_py_cursor = 25; audio_sfx(SFX_NAV); }
+        if (d) {
+            int nr = g_py_row + (d < 0 ? -1 : 1);
+            if (nr < 0) nr = 0;
+            if (nr > 2) nr = 2;
+            g_py_row = nr;
+            if (g_py_col >= py_row_len(nr)) g_py_col = py_row_len(nr) - 1;
+            audio_sfx(SFX_NAV);
+        }
+        if (a) {
+            int len = py_row_len(g_py_row);
+            g_py_col += a;
+            if (g_py_col < 0) g_py_col = 0;
+            if (g_py_col >= len) g_py_col = len - 1;
+            audio_sfx(SFX_NAV);
+        }
         if (k & HidNpadButton_A) {
-            if (g_py_len < 15) { g_py[g_py_len++] = alphabet[g_py_cursor]; g_py[g_py_len] = 0; }
+            if (g_py_len < 15) {
+                g_py[g_py_len++] = PY_ROWS[g_py_row][g_py_col];
+                g_py[g_py_len] = 0;
+                name_py_changed();
+            }
             audio_sfx(SFX_SET);
         }
-        if (k & HidNpadButton_B) {
-            if (g_py_len > 0) g_py[--g_py_len] = 0;
-            audio_sfx(SFX_NAV);
-        }
-        if (k & HidNpadButton_X) {
-            g_py_len = 0; g_py[0] = 0;
-            audio_sfx(SFX_NAV);
-        }
-        if (k & HidNpadButton_Y) {
-            if (ncand > 0) { g_edit_mode = 1; g_cand_page = 0; g_cand_sel = 0; }
-            else audio_sfx(SFX_GP);
-        }
+        if (k & HidNpadButton_B) name_py_backspace();
+        if (k & HidNpadButton_X) name_py_clear();
+        if (k & HidNpadButton_Y) name_cand_toggle();
     } else {
-        /* 选字：方向键选候选，A 确认 */
-        if (d) { g_cand_sel += d * 4; if (g_cand_sel < 0) g_cand_sel = 0; if (g_cand_sel >= CAND_PER_PAGE) g_cand_sel = CAND_PER_PAGE - 1; audio_sfx(SFX_NAV); }
-        if (a) { g_cand_sel += a; if (g_cand_sel < 0) g_cand_sel = 0; if (g_cand_sel >= CAND_PER_PAGE) g_cand_sel = CAND_PER_PAGE - 1; audio_sfx(SFX_NAV); }
-        int pages = (ncand + CAND_PER_PAGE - 1) / CAND_PER_PAGE; if (pages < 1) pages = 1;
-        if (k & HidNpadButton_ZL) { g_cand_page--; if (g_cand_page < 0) g_cand_page = pages - 1; g_cand_sel = 0; audio_sfx(SFX_NAV); }
-        if (k & HidNpadButton_ZR) { g_cand_page++; if (g_cand_page >= pages) g_cand_page = 0; g_cand_sel = 0; audio_sfx(SFX_NAV); }
+        if (d) { g_cand_sel += d * 4; cand_clamp(ncand); audio_sfx(SFX_NAV); }
+        if (a) { g_cand_sel += a; cand_clamp(ncand); audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_ZL) name_cand_page(-1);
+        if (k & HidNpadButton_ZR) name_cand_page(1);
         if (k & HidNpadButton_B) { g_edit_mode = 0; audio_sfx(SFX_NAV); }
-        if (k & HidNpadButton_A) {
-            int ci = g_cand_page * CAND_PER_PAGE + g_cand_sel;
-            if (ci < ncand && utf8_len(g_edit_name) < NAME_MAX / 3 - 1) {
-                char one[4]; cand_at(cands, ci, one);
-                strcat(g_edit_name, one);
-                g_py_len = 0; g_py[0] = 0;      /* 选完清空拼音，继续下一个字 */
-                g_edit_mode = 0; g_py_cursor = 0;
-                audio_sfx(SFX_SET);
-            }
-        }
+        if (k & HidNpadButton_X) name_py_clear();
+        if (k & HidNpadButton_Y) name_cand_toggle();
+        if (k & HidNpadButton_A) name_pick_candidate();
     }
 
     if (k & HidNpadButton_Plus) name_editor_done();
-    if (k & HidNpadButton_Minus) {   /* 删掉已选的最后一个字 */
-        int n = utf8_len(g_edit_name);
-        if (n > 0) g_edit_name[(n - 1) * 3] = 0;
+    if (k & HidNpadButton_Minus) name_del_char();
+}
+
+static int py_key_hit(int x, int y, int *row, int *col)
+{
+    for (int r = 0; r < 3; r++) {
+        int len = py_row_len(r);
+        int rx = py_row_x(r);
+        int ry = PY_ROW_Y0 + r * PY_ROW_STEP;
+        if (y < ry - 4 || y > ry + PY_KEY_H + 4) continue;
+        for (int c = 0; c < len; c++) {
+            int kx = rx + c * (PY_KEY_W + PY_KEY_GAP);
+            if (x >= kx - 4 && x <= kx + PY_KEY_W + 4) {
+                *row = r; *col = c;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int py_cand_hit(int x, int y)
+{
+    if (y < PY_CAND_Y0 - 4 || y > PY_CAND_Y0 + PY_CAND_H + 4) return -1;
+    for (int i = 0; i < CAND_PER_PAGE; i++) {
+        int cx = PY_CAND_X0 + i * PY_CAND_STEP;
+        if (x >= cx - 4 && x <= cx + PY_CAND_W + 4) return i;
+    }
+    if (x >= 1190 && x <= 1240) return CAND_PER_PAGE;  /* 页码：点一下翻页 */
+    return -1;
+}
+
+static int py_func_hit(int x, int y)
+{
+    if (y < PY_FUNC_Y0 - 4 || y > PY_FUNC_Y0 + PY_FUNC_H + 4) return -1;
+    for (int i = 0; i < 5; i++) {
+        if (x >= PY_FUNC_X[i] - 4 && x <= PY_FUNC_X[i] + PY_FUNC_W[i] + 4) return i;
+    }
+    return -1;
+}
+
+static void name_editor_touch(int x, int y)
+{
+    int r = 0, c = 0;
+    if (py_key_hit(x, y, &r, &c)) {
+        g_edit_mode = 0;
+        g_py_row = r; g_py_col = c;
+        if (g_py_len < 15) {
+            g_py[g_py_len++] = PY_ROWS[r][c];
+            g_py[g_py_len] = 0;
+            name_py_changed();
+        }
+        audio_sfx(SFX_SET);
+        return;
+    }
+
+    int ci = py_cand_hit(x, y);
+    if (ci >= 0) {
+        if (ci == CAND_PER_PAGE) { name_cand_page(1); return; }
+        const char *cands = g_py_len ? py_lookup(g_py) : NULL;
+        int ncand = cands ? (int)strlen(cands) / 3 : 0;
+        if (ci >= ncand) { audio_sfx(SFX_GP); return; }
+        g_edit_mode = 1; g_cand_sel = ci;
+        name_pick_candidate();
+        return;
+    }
+
+    int fi = py_func_hit(x, y);
+    if (fi >= 0) {
+        switch (fi) {
+        case 0: name_py_backspace(); break;
+        case 1: name_py_clear();     break;
+        case 2: name_cand_toggle();  break;
+        case 3: name_del_char();     break;
+        case 4: name_editor_done();  break;
+        default: break;
+        }
+        return;
+    }
+
+    /* 点姓名/拼音区域：从选字回到键盘 */
+    if (g_edit_mode == 1 && y >= 118 && y < 300) {
+        g_edit_mode = 0;
         audio_sfx(SFX_NAV);
     }
 }
@@ -1568,7 +1781,7 @@ static void stats_update(u64 k, PadState *pad)
 
 static void touch_tap(int x, int y)
 {
-    (void)y;
+    if (g_screen == SCR_NAME) { name_editor_touch(x, y); return; }
 
     if (g_detail == 1 || g_detail == 2) { g_detail = 0; audio_sfx(SFX_NAV); return; }
 
