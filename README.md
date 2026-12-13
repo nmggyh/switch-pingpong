@@ -16,7 +16,8 @@
 - **发球自动轮换**：每 2 分换发；10 平后每 1 分换发；每局先发球方交替。
 - **3 / 5 / 7 局可选**（Best of N，先赢 `(N+1)/2` 局）。
 - **局点 / 赛点提示**：临近制胜分时闪烁「局点」/「赛点」。
-- **音效**：得分、局点、局末、赛末音效全部在运行时用正弦波合成，**不含任何音频素材、不占体积**；左右两方用不同音高区分。
+- **音效**：得分音效在运行时用正弦波合成，无音频素材、不占体积；左右两方用不同音高区分。
+- **中文语音播报**：进入局点 / 赛点、一局结束、比赛结束时报出「左方赛点」「第三局结束」「比赛结束，右方获胜」。15 段音频用 Edge TTS 预生成、16kHz 单声道嵌入 NRO（427KB），播放时 3 倍线性插值上采样到 48kHz。
 - **震动**：得分短促轻震，赢下一局/整场时震动加重。
 - **撤销**：可撤销上一分，包括撤销刚打完的制胜分（回到局点前）。
 - **重置本局 / 重开整场**。
@@ -141,16 +142,26 @@ nxlink -s pingpong.nro
 
 字号以 `ATLAS_EM = 44` 为基准缩放，所以同一个字在 18 / 22 / 26 / 30 / 34 / 52 号下由运行时双线性缩放得到并缓存，不需要为每个字号单独烘焙。
 
+### 改语音
+
+1. 编辑 `tools/gen_voice.py` 里的 `CLIPS`（枚举名 + 播报文本）和 `VOICE`（音色，可用 `zh-CN-YunxiNeural`、`zh-CN-XiaoyiNeural` 等）。
+2. `python tools/gen_voice.py` → 重新生成 `source/voice_data.h`（首次合成会联网，之后复用缓存）。
+3. 在 `source/main.c` 里用 `voice_enqueue(VC_xxx)` 调用；索引宏由脚本自动生成。
+
+想调节奏就改 `edge_tts.Communicate(..., rate="+8%")` 里的百分比。
+
 ## 目录结构
 
 ```
 Makefile                     构建脚本（devkitPro 官方模板，链接 -lnx -lm）
 .github/workflows/build.yml  云端编译（GitHub Actions → 自动产出 pingpong.nro）
 icon.jpg                     256×256 应用图标
-source/main.c                全部逻辑、渲染、音效合成、震动
+source/main.c                全部逻辑、渲染、音效合成、语音调度、震动
 source/font_atlas.h          中文字形图集（196KB 位图，由 bake_font.py 生成）
+source/voice_data.h          中文语音 PCM（427KB，由 gen_voice.py 生成）
 assets/fonts/NotoSansSC-*.otf 字体源文件 + OFL 许可证（不参与编译，仅供重新烘焙）
 tools/bake_font.py           字体烘焙：TTF/OTF → 字形图集 + 度量
+tools/gen_voice.py           语音生成：Edge TTS → 16kHz PCM → C 数组（自动裁静音）
 tools/mock_cn.py             用同一套图集渲染整屏中文效果图（真机预览的可靠替代）
 tools/test_rules.py          计分规则断言测试
 preview.html                 规则演示版（旧版英文界面，仅用于验证计分逻辑）
@@ -163,11 +174,12 @@ tools/mock.py                旧版英文界面布局校验（已由 mock_cn.py 
 - 7 段数码管 0–9 编码：逐段像素采样校验，坐标与编码无误。
 - 字形图集：136 字形，逐字渲染检查无裁切、无粘连；界面用到的 60 个字符全部覆盖（脚本自检）。
 - 中文整屏效果图由 `mock_cn.py` 用**与 C 端完全相同的位图和度量**渲染，即真机预期效果。
-- 云端编译产物 `pingpong.nro`（425KB）结构校验：NRO 分段链自洽、图标 JPEG 正常、NACP 标题/作者正确、中文字符串已嵌入。
+- 云端编译产物 `pingpong.nro`（843KB）结构校验：NRO 分段链自洽、图标 JPEG 正常、NACP 标题/作者正确、中文字符串已嵌入、语音 PCM 落在只读段。
+- 语音片段：15 段全部生成并逐段校验时长（0.83–1.01s/段，合计 13.7s）；`assets/romfs/voice/_preview.wav` 可直接试听效果。
 
 ## 限制
 
 - 必须运行在**已破解（CFW，如 Atmosphère）**的 Switch 上，通过 hbmenu 启动；官方系统无法安装自制程序。
-- **音频在 applet 模式（相册入口）可能被系统拒绝**，此时静音运行不报错；要声音请用 title-override 方式启动。
+- **音频在 applet 模式（相册入口）可能被系统拒绝**，此时音效与语音都静音、程序不报错也不卡；要声音请用 title-override 方式启动。
 - 界面按 **1280×720** 设计；若要 1080p，需要同时改 `W/H` 并微调各处坐标。
 - 双打按“两队”计分与轮换；如需严格四人轮转发球，可在状态机里扩展发球序列。
