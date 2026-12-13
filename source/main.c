@@ -1,12 +1,10 @@
 /*
- * Ping Pong Scoreboard - Nintendo Switch homebrew (libnx)
+ * 乒乓球计分板 — Nintendo Switch homebrew (libnx)
  *
- * A clean, single-screen table-tennis scoreboard:
- *   - 11-point games, win by 2
- *   - best of 3 / 5 / 7 (selectable before the match starts)
- *   - automatic serve rotation (2 serves each, 1 each at deuce)
- *   - game point / match point indicator
- *   - undo, reset current game, reset match
+ * 中文界面 · 矢量字形（Noto Sans SC 烘焙图集）· 7 段数码管比分
+ * 代码合成音效 · HD 震动反馈
+ *
+ * 规则：11 分制净胜 2 分；每 2 分换发，10 平后每 1 分换发；三/五/七局
  *
  * Build with devkitPro (devkitA64 + libnx). See README.md.
  */
@@ -16,17 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
-#include "font5x7.h"
+#include "font_atlas.h"
 
 /* ------------------------------------------------------------------ */
-/*  Display                                                            */
+/*  显示                                                               */
 /* ------------------------------------------------------------------ */
 
 #define W 1280
 #define H 720
 
-/* PIXEL_FORMAT_RGBA_8888 -> bytes in memory are R,G,B,A */
+/* PIXEL_FORMAT_RGBA_8888 -> 内存字节序为 R,G,B,A */
 #define RGB(r, g, b) ((u32)(r) | ((u32)(g) << 8) | ((u32)(b) << 16) | 0xFF000000u)
 
 #define C_BG       RGB(10, 13, 18)
@@ -35,17 +34,12 @@
 #define C_TEXT     RGB(230, 237, 243)
 #define C_MUTED    RGB(120, 134, 150)
 #define C_P1       RGB(255, 77, 77)
-#define C_P1_DIM   RGB(64, 26, 28)
-#define C_P1_OFF   RGB(20, 25, 33)
 #define C_P2       RGB(52, 211, 255)
-#define C_P2_DIM   RGB(20, 48, 60)
-#define C_P2_OFF   RGB(20, 25, 33)
 #define C_SERVE    RGB(255, 214, 64)
-#define C_GREEN    RGB(80, 220, 120)
 #define C_BLACK    RGB(0, 0, 0)
 
 static u32 *g_fb = NULL;
-static u32 g_stride = 0;      /* in pixels */
+static u32 g_stride = 0;
 static int g_frame = 0;
 
 static inline void put_px(int x, int y, u32 c)
@@ -76,7 +70,7 @@ static void outline_rect(int x, int y, int w, int h, int t, u32 c)
     fill_rect(x + w - t, y, t, h, c);
 }
 
-static u32 blend_px(u32 dst, u32 src, int a)
+static inline u32 blend_px(u32 dst, u32 src, int a)
 {
     int dr = dst & 0xFF, dg = (dst >> 8) & 0xFF, db = (dst >> 16) & 0xFF;
     int sr = src & 0xFF, sg = (src >> 8) & 0xFF, sb = (src >> 16) & 0xFF;
@@ -100,67 +94,170 @@ static void blend_rect(int x, int y, int w, int h, u32 c, int a)
     }
 }
 
-static void fill_circle(int cx, int cy, int r, u32 c)
-{
-    for (int y = -r; y <= r; y++)
-        for (int x = -r; x <= r; x++)
-            if (x * x + y * y <= r * r) put_px(cx + x, cy + y, c);
-}
-
-static void ring_circle(int cx, int cy, int r, int th, u32 c)
-{
-    int rin = r - th;
-    if (rin < 0) rin = 0;
-    for (int y = -r; y <= r; y++)
-        for (int x = -r; x <= r; x++) {
-            int d = x * x + y * y;
-            if (d <= r * r && d >= rin * rin) put_px(cx + x, cy + y, c);
-        }
-}
-
 /* ------------------------------------------------------------------ */
-/*  Text (5x7 bitmap font, nearest-neighbour scaled)                   */
+/*  字形渲染（图集 + 双线性缩放 + 按字号缓存）                          */
 /* ------------------------------------------------------------------ */
 
-static int text_width(int scale, const char *s)
+#define CACHE_MAX 1600
+
+typedef struct {
+    unsigned int cp;
+    int size;
+    int w, h;
+    int ox, oy;
+    unsigned char *px;
+} CXGlyph;
+
+static CXGlyph g_cache[CACHE_MAX];
+static int g_cache_n = 0;
+
+static const Glyph *atlas_find(unsigned int cp)
 {
-    int n = 0;
-    for (; *s; s++) n++;
-    if (n == 0) return 0;
-    return n * 6 * scale - scale;
+    int n = (int)(sizeof(g_glyphs) / sizeof(g_glyphs[0]));
+    for (int i = 0; i < n; i++)
+        if (g_glyphs[i].cp == cp) return &g_glyphs[i];
+    return NULL;
 }
 
-static void draw_text(int x, int y, int scale, const char *s, u32 c)
+static inline int atlas_at(int x, int y)
 {
-    int cx = x;
-    for (; *s; s++) {
-        int ch = (unsigned char)*s;
-        if (ch >= 'a' && ch <= 'z') ch -= 32;
-        int idx = ch - FONT5X7_FIRST;
-        if (idx < 0 || idx >= FONT5X7_COUNT) idx = ' ' - FONT5X7_FIRST;
-        const uint8_t *g = font5x7[idx];
-        for (int row = 0; row < 7; row++) {
-            uint8_t bits = g[row];
-            if (!bits) continue;
-            for (int col = 0; col < 5; col++) {
-                if ((bits >> col) & 1)
-                    fill_rect(cx + col * scale, y + row * scale, scale, scale, c);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= ATLAS_W) x = ATLAS_W - 1;
+    if (y >= ATLAS_H) y = ATLAS_H - 1;
+    return g_atlas[y * ATLAS_W + x];
+}
+
+/* UTF-8 解一个码位 */
+static unsigned int utf8_next(const unsigned char **p)
+{
+    unsigned char c = **p;
+    if (c < 0x80) { (*p)++; return c; }
+    if ((c & 0xE0) == 0xC0 && (*p)[1]) {
+        unsigned int v = ((unsigned int)(c & 0x1F) << 6) | ((*p)[1] & 0x3F);
+        *p += 2; return v;
+    }
+    if ((c & 0xF0) == 0xE0 && (*p)[1] && (*p)[2]) {
+        unsigned int v = ((unsigned int)(c & 0x0F) << 12)
+                       | ((unsigned int)((*p)[1] & 0x3F) << 6)
+                       | ((*p)[2] & 0x3F);
+        *p += 3; return v;
+    }
+    if ((c & 0xF8) == 0xF0) { *p += 4; return 0xFFFD; }
+    (*p)++; return c;
+}
+
+static CXGlyph *cached_glyph(unsigned int cp, int size)
+{
+    for (int i = 0; i < g_cache_n; i++)
+        if (g_cache[i].cp == cp && g_cache[i].size == size)
+            return &g_cache[i];
+
+    const Glyph *g = atlas_find(cp);
+    if (!g || g_cache_n >= CACHE_MAX) return NULL;
+
+    CXGlyph *d = &g_cache[g_cache_n];
+    d->cp = cp;
+    d->size = size;
+    d->px = NULL;
+    d->w = d->h = 0;
+
+    float s = (float)size / (float)ATLAS_EM;
+    d->ox = (int)(g->left * s + 0.5f);
+    d->oy = (int)(g->top * s + 0.5f);
+
+    if (g->w > 0 && g->h > 0) {
+        int nw = (int)(g->w * s + 0.5f); if (nw < 1) nw = 1;
+        int nh = (int)(g->h * s + 0.5f); if (nh < 1) nh = 1;
+        unsigned char *px = (unsigned char *)malloc((size_t)nw * (size_t)nh);
+        if (!px) { g_cache_n++; return d; }
+
+        for (int dy = 0; dy < nh; dy++) {
+            float sy = ((float)dy + 0.5f) / s - 0.5f;
+            int y0 = (int)floorf(sy);
+            float fy = sy - (float)y0;
+            for (int dx = 0; dx < nw; dx++) {
+                float sx = ((float)dx + 0.5f) / s - 0.5f;
+                int x0 = (int)floorf(sx);
+                float fx = sx - (float)x0;
+
+                float v00 = (float)atlas_at(g->x + x0,     g->y + y0);
+                float v10 = (float)atlas_at(g->x + x0 + 1, g->y + y0);
+                float v01 = (float)atlas_at(g->x + x0,     g->y + y0 + 1);
+                float v11 = (float)atlas_at(g->x + x0 + 1, g->y + y0 + 1);
+
+                float t = (v00 * (1.0f - fx) + v10 * fx) * (1.0f - fy)
+                        + (v01 * (1.0f - fx) + v11 * fx) * fy;
+                px[dy * nw + dx] = (unsigned char)(t + 0.5f);
             }
         }
-        cx += 6 * scale;
+        d->w = nw; d->h = nh; d->px = px;
+    }
+
+    g_cache_n++;
+    return d;
+}
+
+static void blit_alpha(int px, int py, const unsigned char *a, int w, int h, u32 c)
+{
+    int sr = c & 0xFF, sg = (c >> 8) & 0xFF, sb = (c >> 16) & 0xFF;
+    u32 solid = (u32)sr | ((u32)sg << 8) | ((u32)sb << 16) | 0xFF000000u;
+    for (int yy = 0; yy < h; yy++) {
+        int dy = py + yy;
+        if (dy < 0 || dy >= H) continue;
+        u32 *row = g_fb + dy * g_stride;
+        const unsigned char *arow = a + yy * w;
+        for (int xx = 0; xx < w; xx++) {
+            int dx = px + xx;
+            if (dx < 0 || dx >= W) continue;
+            int al = arow[xx];
+            if (al == 0) continue;
+            row[dx] = (al == 255) ? solid : blend_px(row[dx], solid, al);
+        }
     }
 }
 
-static void draw_text_center(int cx, int y, int scale, const char *s, u32 c)
+/* y 为行框顶端；字号 size 对应 em 高度 */
+static void draw_text(int x, int y, int size, const char *s, u32 c)
 {
-    draw_text(cx - text_width(scale, s) / 2, y, scale, s, c);
+    float sc = (float)size / (float)ATLAS_EM;
+    float cx = (float)x;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned int cp = utf8_next(&p);
+        const Glyph *g = atlas_find(cp);
+        if (!g) { cx += (float)size * 0.5f; continue; }
+        CXGlyph *cg = cached_glyph(cp, size);
+        if (cg && cg->px)
+            blit_alpha((int)(cx + 0.5f) + cg->ox, y + cg->oy, cg->px, cg->w, cg->h, c);
+        cx += (float)g->adv * sc;
+    }
+}
+
+static float text_width_f(int size, const char *s)
+{
+    float sc = (float)size / (float)ATLAS_EM;
+    float w = 0.0f;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned int cp = utf8_next(&p);
+        const Glyph *g = atlas_find(cp);
+        w += g ? (float)g->adv * sc : (float)size * 0.5f;
+    }
+    return w;
+}
+
+static void draw_text_center(int cx, int y, int size, const char *s, u32 c)
+{
+    int w = (int)(text_width_f(size, s) + 0.5f);
+    draw_text(cx - w / 2, y, size, s, c);
 }
 
 /* ------------------------------------------------------------------ */
-/*  7-segment digits                                                   */
+/*  7 段数码管                                                          */
 /* ------------------------------------------------------------------ */
 
-/* bit0..6 = segments a,b,c,d,e,f,g */
+/* bit0..6 = 段 a,b,c,d,e,f,g */
 static void draw_7seg(int x, int y, int w, int h, int digit, u32 on, u32 off)
 {
     static const uint8_t SEG[10] = {
@@ -176,19 +273,201 @@ static void draw_7seg(int x, int y, int w, int h, int digit, u32 on, u32 off)
     int bv0 = ym + t + t / 2, bv1 = y + h - t - t / 2;
 
     uint8_t m = SEG[digit % 10];
-#define ON(n) ((m >> (n)) & 1)
-    fill_rect(hx, y, hw, t, ON(0) ? on : off);            /* a */
-    fill_rect(xR, tv0, t, tv1 - tv0, ON(1) ? on : off);   /* b */
-    fill_rect(xR, bv0, t, bv1 - bv0, ON(2) ? on : off);   /* c */
-    fill_rect(hx, y + h - t, hw, t, ON(3) ? on : off);    /* d */
-    fill_rect(xL, bv0, t, bv1 - bv0, ON(4) ? on : off);   /* e */
-    fill_rect(xL, tv0, t, tv1 - tv0, ON(5) ? on : off);   /* f */
-    fill_rect(hx, ym, hw, t, ON(6) ? on : off);           /* g */
-#undef ON
+#define SEGON(n) ((m >> (n)) & 1)
+    fill_rect(hx, y, hw, t, SEGON(0) ? on : off);
+    fill_rect(xR, tv0, t, tv1 - tv0, SEGON(1) ? on : off);
+    fill_rect(xR, bv0, t, bv1 - bv0, SEGON(2) ? on : off);
+    fill_rect(hx, y + h - t, hw, t, SEGON(3) ? on : off);
+    fill_rect(xL, bv0, t, bv1 - bv0, SEGON(4) ? on : off);
+    fill_rect(xL, tv0, t, tv1 - tv0, SEGON(5) ? on : off);
+    fill_rect(hx, ym, hw, t, SEGON(6) ? on : off);
+#undef SEGON
 }
 
 /* ------------------------------------------------------------------ */
-/*  Game state                                                         */
+/*  音效（48kHz 立体声，运行时合成，无音频素材）                        */
+/* ------------------------------------------------------------------ */
+
+#define ARATE         48000
+#define ABUF_SAMPLES  32768
+#define ABUF_BYTES    (ABUF_SAMPLES * 4)
+
+enum { SFX_NONE = -1, SFX_P1 = 0, SFX_P2 = 1, SFX_GP = 2, SFX_GAME = 3, SFX_MATCH = 4 };
+
+static s16 g_abuf[ABUF_SAMPLES * 2] __attribute__((aligned(0x1000)));
+static AudioOutBuffer g_aob;
+static volatile int g_sfx_req = SFX_NONE;
+static volatile int g_audio_ok = 0;
+static volatile int g_audio_run = 1;
+
+static Thread g_ath;
+static u8 *g_astack = NULL;
+static int g_ath_started = 0;
+
+static void add_tone(int *pos, float freq, float dur, float vol)
+{
+    int n = (int)(dur * (float)ARATE);
+    int start = *pos;
+    int atk = (int)(0.006f * (float)ARATE);
+    if (atk < 1) atk = 1;
+
+    for (int i = 0; i < n; i++) {
+        int idx = start + i;
+        if (idx >= ABUF_SAMPLES) break;
+        float env;
+        if (i < atk) {
+            env = (float)i / (float)atk;
+        } else {
+            int tail = n - atk;
+            float u = (tail > 0) ? (float)(i - atk) / (float)tail : 1.0f;
+            env = (1.0f - u);
+            env *= env;
+        }
+        float t = (float)i / (float)ARATE;
+        float v = sinf(2.0f * 3.14159265f * freq * t) * env * vol;
+        s16 s = (s16)(v * 32767.0f);
+        g_abuf[idx * 2 + 0] = s;
+        g_abuf[idx * 2 + 1] = s;
+    }
+
+    *pos = start + n;
+    if (*pos > ABUF_SAMPLES) *pos = ABUF_SAMPLES;
+}
+
+static int synth_sfx(int id)
+{
+    int pos = 0;
+    switch (id) {
+    case SFX_P1:
+        add_tone(&pos, 1244.5f, 0.15f, 0.20f);
+        break;
+    case SFX_P2:
+        add_tone(&pos, 830.6f, 0.15f, 0.20f);
+        break;
+    case SFX_GP:
+        add_tone(&pos, 987.8f, 0.11f, 0.22f);
+        pos += ARATE / 100;
+        add_tone(&pos, 1318.5f, 0.20f, 0.22f);
+        break;
+    case SFX_GAME:
+        add_tone(&pos, 784.0f, 0.11f, 0.22f);
+        pos += ARATE / 100;
+        add_tone(&pos, 987.8f, 0.11f, 0.22f);
+        pos += ARATE / 100;
+        add_tone(&pos, 1318.5f, 0.26f, 0.22f);
+        break;
+    case SFX_MATCH:
+        add_tone(&pos, 659.3f, 0.11f, 0.20f);
+        pos += ARATE / 100;
+        add_tone(&pos, 784.0f, 0.11f, 0.20f);
+        pos += ARATE / 100;
+        add_tone(&pos, 987.8f, 0.11f, 0.20f);
+        pos += ARATE / 100;
+        add_tone(&pos, 1318.5f, 0.38f, 0.24f);
+        break;
+    default:
+        return 0;
+    }
+    return pos;
+}
+
+static void audio_thread(void *arg)
+{
+    (void)arg;
+
+    Result rc = audoutInitialize();
+    if (R_FAILED(rc)) return;
+
+    u32 rate = 0, chans = 0;
+    PcmFormat fmt;
+    AudioOutState st;
+    rc = audoutOpenAudioOut(NULL, NULL, ARATE, 2, &rate, &chans, &fmt, &st);
+    if (R_FAILED(rc)) {
+        audoutExit();
+        return;
+    }
+
+    audoutStartAudioOut();
+    g_audio_ok = 1;
+
+    while (g_audio_run) {
+        int id = g_sfx_req;
+        if (id != SFX_NONE) {
+            g_sfx_req = SFX_NONE;
+            memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
+            int n = synth_sfx(id);
+            if (n > 0) {
+                memset(&g_aob, 0, sizeof(g_aob));
+                g_aob.next = NULL;
+                g_aob.buffer = g_abuf;
+                g_aob.buffer_size = ABUF_BYTES;
+                g_aob.data_size = (u64)n * 4;
+                g_aob.data_offset = 0;
+                if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&g_aob))) {
+                    AudioOutBuffer *rel = NULL;
+                    u32 cnt = 0;
+                    audoutWaitPlayFinish(&rel, &cnt, 1000000000ULL);
+                }
+            }
+        }
+        svcSleepThread(1000000ULL);
+    }
+
+    audoutStopAudioOut();
+    audoutExit();
+    g_audio_ok = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  震动                                                                */
+/* ------------------------------------------------------------------ */
+
+static HidVibrationDeviceHandle g_vib[2];
+static HidVibrationValue g_vibval[2];
+static int g_vib_n = 0;
+static int g_vib_until = -1;
+
+static void vib_init(void)
+{
+    if (R_SUCCEEDED(hidInitializeVibrationDevices(g_vib, 2, HidNpadIdType_No1,
+                                                  HidNpadStyleTag_NpadJoyDual)))
+        g_vib_n = 2;
+    else if (R_SUCCEEDED(hidInitializeVibrationDevices(g_vib, 1, HidNpadIdType_Handheld,
+                                                       HidNpadStyleTag_NpadHandheld)))
+        g_vib_n = 1;
+    else
+        g_vib_n = 0;
+}
+
+static void vib_send(float amp)
+{
+    if (g_vib_n <= 0) return;
+    for (int i = 0; i < g_vib_n; i++) {
+        g_vibval[i].amp_low = amp;
+        g_vibval[i].freq_low = 160.0f;
+        g_vibval[i].amp_high = amp * 0.45f;
+        g_vibval[i].freq_high = 320.0f;
+    }
+    hidSendVibrationValues(g_vib, g_vibval, g_vib_n);
+}
+
+static void vib_pulse(void)
+{
+    if (g_vib_n <= 0) return;
+    vib_send(0.55f);
+    g_vib_until = g_frame + 8;
+}
+
+static void vib_tick(void)
+{
+    if (g_vib_until > 0 && g_frame >= g_vib_until) {
+        g_vib_until = -1;
+        vib_send(0.0f);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  比赛状态                                                            */
 /* ------------------------------------------------------------------ */
 
 enum { PH_PLAY = 0, PH_GAME = 1, PH_MATCH = 2 };
@@ -202,19 +481,19 @@ typedef struct {
 } Snapshot;
 
 typedef struct {
-    int s[2];        /* points this game   */
-    int games[2];    /* games won          */
-    int target;      /* points per game    */
-    int bestOf;      /* 3 / 5 / 7          */
-    int gameNo;      /* 1-based            */
-    int startServer; /* who served first in this game */
+    int s[2];
+    int games[2];
+    int target;
+    int bestOf;
+    int gameNo;
+    int startServer;
     int phase;
-    int winner;      /* last game / match winner, 0/1 */
+    int winner;
     int histLen;
     Snapshot hist[MAX_HIST];
 } Game;
 
-static const char *NAME[2] = { "PLAYER 1", "PLAYER 2" };
+static const char *NAME[2] = { "左方", "右方" };
 
 static int games_needed(const Game *g) { return (g->bestOf + 1) / 2; }
 
@@ -222,6 +501,7 @@ static void reset_match(Game *g)
 {
     g->s[0] = g->s[1] = 0;
     g->games[0] = g->games[1] = 0;
+    if (g->bestOf != 3 && g->bestOf != 5 && g->bestOf != 7) g->bestOf = 5;
     g->target = 11;
     g->gameNo = 1;
     g->startServer = 0;
@@ -234,8 +514,8 @@ static int current_server(const Game *g)
 {
     int total = g->s[0] + g->s[1];
     int base;
-    if (total < 20) base = total / 2;         /* 2 serves each         */
-    else            base = 10 + (total - 20); /* 1 serve each at deuce */
+    if (total < 20) base = total / 2;
+    else            base = 10 + (total - 20);
     return (g->startServer + base) & 1;
 }
 
@@ -262,18 +542,51 @@ static void undo(Game *g)
     g->winner = -1;
 }
 
+static int is_game_point(const Game *g, int p)
+{
+    if (g->phase != PH_PLAY) return 0;
+    int a = g->s[p] + 1;
+    int b = g->s[1 - p];
+    return (a >= g->target && (a - b) >= 2);
+}
+
+static int is_match_point(const Game *g, int p)
+{
+    return is_game_point(g, p) && (g->games[p] + 1 >= games_needed(g));
+}
+
 static void add_point(Game *g, int p)
 {
     if (g->phase != PH_PLAY) return;
+
+    int gp0 = is_game_point(g, 0);
+    int gp1 = is_game_point(g, 1);
+
     push_hist(g);
     g->s[p]++;
+
     int a = g->s[p], b = g->s[1 - p];
     if (a >= g->target && (a - b) >= 2) {
         g->games[p]++;
         g->winner = p;
-        if (g->games[p] >= games_needed(g)) g->phase = PH_MATCH;
-        else                                g->phase = PH_GAME;
+        if (g->games[p] >= games_needed(g)) {
+            g->phase = PH_MATCH;
+            g_sfx_req = SFX_MATCH;
+        } else {
+            g->phase = PH_GAME;
+            g_sfx_req = SFX_GAME;
+        }
+        vib_send(0.75f);
+        g_vib_until = g_frame + 22;
+        return;
     }
+
+    int ngp0 = is_game_point(g, 0);
+    int ngp1 = is_game_point(g, 1);
+    if ((ngp0 && !gp0) || (ngp1 && !gp1)) g_sfx_req = SFX_GP;
+    else                                  g_sfx_req = (p == 0) ? SFX_P1 : SFX_P2;
+
+    vib_pulse();
 }
 
 static void next_game(Game *g)
@@ -307,72 +620,42 @@ static void cycle_best_of(Game *g, int dir)
     g->bestOf = opts[idx];
 }
 
-/* Is player p one point away from winning the game? */
-static int is_game_point(const Game *g, int p)
-{
-    if (g->phase != PH_PLAY) return 0;
-    int a = g->s[p] + 1;       /* hypothetical next point */
-    int b = g->s[1 - p];
-    return (a >= g->target && (a - b) >= 2);
-}
-
-static int is_match_point(const Game *g, int p)
-{
-    return is_game_point(g, p) && (g->games[p] + 1 >= games_needed(g));
-}
-
 /* ------------------------------------------------------------------ */
-/*  Drawing                                                            */
+/*  绘制                                                                */
 /* ------------------------------------------------------------------ */
 
 static void draw_panel(const Game *g, int i, int x, int y, int w, int h, int serving)
 {
     u32 accent = (i == 0) ? C_P1 : C_P2;
-    u32 dim    = (i == 0) ? C_P1_DIM : C_P2_DIM;
-    u32 off    = (i == 0) ? C_P1_OFF : C_P2_OFF;
+    u32 off    = C_PANEL;
 
     fill_rect(x, y, w, h, C_PANEL);
     outline_rect(x, y, w, h, 2, C_PANEL2);
     fill_rect(x, y, w, 6, accent);
     if (serving) fill_rect(x, y + h - 8, w, 8, C_SERVE);
 
-    /* name */
-    draw_text(x + 28, y + 26, 2, NAME[i], accent);
+    draw_text(x + 30, y + 20, 30, NAME[i], accent);
 
-    if (serving) {
-        int tw = text_width(2, "SERVE");
-        draw_text(x + w - 28 - tw, y + 26, 2, "SERVE", C_SERVE);
-    }
-
-    /* big digits */
     int dw = 116, dh = 196, gap = 26;
     int total = 2 * dw + gap;
     int sx = x + (w - total) / 2;
     int sy = y + 64;
-    int tens = g->s[i] / 10;
-    int ones = g->s[i] % 10;
-    draw_7seg(sx, sy, dw, dh, tens, accent, off);
-    draw_7seg(sx + dw + gap, sy, dw, dh, ones, accent, off);
+    draw_7seg(sx, sy, dw, dh, g->s[i] / 10, accent, off);
+    draw_7seg(sx + dw + gap, sy, dw, dh, g->s[i] % 10, accent, off);
 
-    /* game point / match point */
     if (is_match_point(g, i)) {
         if (((g_frame / 30) & 1) == 0)
-            draw_text_center(x + w / 2, y + 276, 2, "MATCH POINT", C_SERVE);
+            draw_text_center(x + w / 2, y + 282, 26, "赛点", C_SERVE);
     } else if (is_game_point(g, i)) {
         if (((g_frame / 30) & 1) == 0)
-            draw_text_center(x + w / 2, y + 276, 2, "GAME POINT", C_TEXT);
+            draw_text_center(x + w / 2, y + 282, 26, "局点", C_TEXT);
     }
 
-    /* games-won dots */
     int need = games_needed(g);
-    int r = 12, sp = 44;
-    int dots_w = need * (2 * r) + (need - 1) * (sp - 2 * r);
-    int dx = x + (w - dots_w) / 2;
-    int cy = y + h - 56;
     for (int k = 0; k < need; k++) {
-        int cx = dx + r + k * sp;
-        if (k < g->games[i]) fill_circle(cx, cy, r, accent);
-        else                 ring_circle(cx, cy, r, 3, dim);
+        int cx = x + 34 + k * 26;
+        int cy = y + h - 30;
+        fill_rect(cx, cy, 16, 16, (k < g->games[i]) ? accent : C_PANEL2);
     }
 }
 
@@ -388,21 +671,22 @@ static void draw_overlay(const Game *g)
     fill_rect(cx, cy, cw, 6, col);
     outline_rect(cx, cy, cw, ch, 2, C_PANEL2);
 
-    char buf[96];
+    char buf[128];
 
     if (g->phase == PH_GAME) {
-        draw_text_center(W / 2, cy + 42, 8, "GAME", C_TEXT);
-        snprintf(buf, sizeof(buf), "%s TAKES THE GAME", NAME[g->winner]);
-        draw_text_center(W / 2, cy + 150, 3, buf, col);
+        snprintf(buf, sizeof(buf), "第 %d 局结束", g->gameNo);
+        draw_text_center(W / 2, cy + 44, 52, buf, C_TEXT);
+        snprintf(buf, sizeof(buf), "%s 拿下本局", NAME[g->winner]);
+        draw_text_center(W / 2, cy + 140, 32, buf, col);
         if (((g_frame / 30) & 1) == 0)
-            draw_text_center(W / 2, cy + 250, 2, "PRESS A TO CONTINUE", C_TEXT);
+            draw_text_center(W / 2, cy + 268, 22, "按 A 继续", C_TEXT);
     } else {
-        draw_text_center(W / 2, cy + 42, 8, "MATCH", C_TEXT);
-        snprintf(buf, sizeof(buf), "%s WINS", NAME[g->winner]);
-        draw_text_center(W / 2, cy + 150, 3, buf, col);
-        snprintf(buf, sizeof(buf), "GAMES  %d - %d", g->games[0], g->games[1]);
-        draw_text_center(W / 2, cy + 205, 2, buf, C_MUTED);
-        draw_text_center(W / 2, cy + 262, 2, "MINUS: NEW MATCH    PLUS: EXIT", C_TEXT);
+        draw_text_center(W / 2, cy + 44, 52, "比赛结束", C_TEXT);
+        snprintf(buf, sizeof(buf), "%s 获胜", NAME[g->winner]);
+        draw_text_center(W / 2, cy + 140, 32, buf, col);
+        snprintf(buf, sizeof(buf), "局数 %d - %d", g->games[0], g->games[1]);
+        draw_text_center(W / 2, cy + 200, 22, buf, C_MUTED);
+        draw_text_center(W / 2, cy + 268, 22, "− 重开    + 退出", C_TEXT);
     }
 }
 
@@ -412,50 +696,52 @@ static void draw(const Game *g)
 
     fill_rect(0, 0, W, H, C_BG);
 
-    /* top bar */
+    /* 顶栏 */
     fill_rect(0, 0, W, 92, C_PANEL);
     fill_rect(0, 92, W, 2, C_PANEL2);
 
-    draw_text(40, 30, 3, "PING PONG", C_TEXT);
+    draw_text(40, 18, 34, "乒乓球计分板", C_TEXT);
     fill_rect(40, 78, 120, 4, C_P1);
     fill_rect(164, 78, 60, 4, C_P2);
 
-    char buf[96];
-    snprintf(buf, sizeof(buf), "BEST OF %d", g->bestOf);
-    draw_text(W - 40 - text_width(2, buf), 22, 2, buf, C_MUTED);
-    snprintf(buf, sizeof(buf), "GAME %d  TO %d", g->gameNo, g->target);
-    draw_text(W - 40 - text_width(2, buf), 50, 2, buf, C_TEXT);
+    char buf[128];
+    const char *bo = (g->bestOf == 3) ? "三局两胜"
+                   : (g->bestOf == 7) ? "七局四胜" : "五局三胜";
+    snprintf(buf, sizeof(buf), "第 %d 局 · %s", g->gameNo, bo);
+    draw_text(W - 40 - (int)(text_width_f(22, buf) + 0.5f), 18, 22, buf, C_MUTED);
 
-    /* panels */
+    snprintf(buf, sizeof(buf), "%d 分制", g->target);
+    draw_text(W - 40 - (int)(text_width_f(22, buf) + 0.5f), 50, 22, buf, C_TEXT);
+
+    /* 两块计分面板 */
     int srv = current_server(g);
     int playing = (g->phase == PH_PLAY);
     draw_panel(g, 0, 40, 110, 580, 384, playing && srv == 0);
     draw_panel(g, 1, 660, 110, 580, 384, playing && srv == 1);
 
-    /* serve pill (only while the game is live) */
+    /* 发球提示 */
     if (playing) {
-        const char *stxt = (srv == 0) ? "LEFT SERVING" : "RIGHT SERVING";
-        int pw = text_width(2, stxt) + 96;
-        if (pw < 260) pw = 260;
-        int px = W / 2 - pw / 2;
+        const char *stxt = (srv == 0) ? "左方发球" : "右方发球";
+        int pw = (int)(text_width_f(26, stxt) + 0.5f) + 136;
+        int px = (W - pw) / 2;
         fill_rect(px, 528, pw, 56, C_PANEL);
         outline_rect(px, 528, pw, 56, 2, C_PANEL2);
-        fill_circle(px + 26, 556, 7, C_SERVE);
-        draw_text(px + 48, 549, 2, stxt, C_SERVE);
+        fill_rect(px + 34, 549, 14, 14, C_SERVE);
+        draw_text(px + 68, 542, 26, stxt, C_SERVE);
     }
 
-    /* controls */
+    /* 底部操作条 */
     fill_rect(40, 612, W - 80, 2, C_PANEL2);
-    draw_text_center(W / 2, 640, 2,
-        "A LEFT+1   B RIGHT+1   X UNDO   Y RESET   L/R BEST OF   - NEW MATCH   + EXIT",
-        C_MUTED);
+    draw_text_center(W / 2, 632, 18,
+        "A / B 加分    X 撤销    Y 本局    − 重开    + 退出", C_MUTED);
 
-    /* overlay */
     if (g->phase != PH_PLAY) draw_overlay(g);
+
+    vib_tick();
 }
 
 /* ------------------------------------------------------------------ */
-/*  Main                                                               */
+/*  入口                                                                */
 /* ------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
@@ -472,15 +758,25 @@ int main(int argc, char **argv)
     PadState pad;
     padInitializeDefault(&pad);
 
+    vib_init();
+
+    g_astack = (u8 *)malloc(0x8000);
+    if (g_astack &&
+        R_SUCCEEDED(threadCreate(&g_ath, audio_thread, NULL, g_astack, 0x8000, 0x2C, -2)) &&
+        R_SUCCEEDED(threadStart(&g_ath))) {
+        g_ath_started = 1;
+    }
+
     Game g;
-    reset_match(&g);
+    memset(&g, 0, sizeof(g));
     g.bestOf = 5;
+    reset_match(&g);
 
     while (appletMainLoop()) {
         padUpdate(&pad);
         u64 k = padGetButtonsDown(&pad);
 
-        if (k & HidNpadButton_Plus) break;      /* exit */
+        if (k & HidNpadButton_Plus) break;
 
         int phase0 = g.phase;
 
@@ -495,7 +791,11 @@ int main(int argc, char **argv)
         if (k & HidNpadButton_Y) reset_points(&g);
         if (k & HidNpadButton_L) cycle_best_of(&g, -1);
         if (k & HidNpadButton_R) cycle_best_of(&g, +1);
-        if (k & HidNpadButton_Minus) reset_match(&g);
+        if (k & HidNpadButton_Minus) {
+            int bo = g.bestOf;
+            reset_match(&g);
+            g.bestOf = bo;
+        }
 
         u32 stride_bytes = 0;
         u32 *fbuf = (u32 *)framebufferBegin(&fb, &stride_bytes);
@@ -504,6 +804,13 @@ int main(int argc, char **argv)
         draw(&g);
         framebufferEnd(&fb);
     }
+
+    g_audio_run = 0;
+    if (g_ath_started) {
+        threadWaitForExit(&g_ath);
+        threadClose(&g_ath);
+    }
+    if (g_astack) free(g_astack);
 
     framebufferClose(&fb);
     return 0;
