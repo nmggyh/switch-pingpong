@@ -17,6 +17,7 @@
 #include <math.h>
 
 #include "font_atlas.h"
+#include "voice_data.h"
 
 /* ------------------------------------------------------------------ */
 /*  显示                                                               */
@@ -289,10 +290,22 @@ static void draw_7seg(int x, int y, int w, int h, int digit, u32 on, u32 off)
 /* ------------------------------------------------------------------ */
 
 #define ARATE         48000
-#define ABUF_SAMPLES  32768
+#define ABUF_SAMPLES  65536          /* 1.36s @48k，容得下最长的一句播报 */
 #define ABUF_BYTES    (ABUF_SAMPLES * 4)
 
 enum { SFX_NONE = -1, SFX_P1 = 0, SFX_P2 = 1, SFX_GP = 2, SFX_GAME = 3, SFX_MATCH = 4 };
+
+/* 语音队列：主线程入队，音频线程出队（单生产者/单消费者） */
+static volatile int g_vq[16];
+static volatile int g_vq_head = 0, g_vq_tail = 0;
+
+static void voice_enqueue(int id)
+{
+    int nxt = (g_vq_head + 1) & 15;
+    if (nxt == g_vq_tail) return;      /* 队列满就丢，不阻塞 UI */
+    g_vq[g_vq_head] = id;
+    g_vq_head = nxt;
+}
 
 static s16 g_abuf[ABUF_SAMPLES * 2] __attribute__((aligned(0x1000)));
 static AudioOutBuffer g_aob;
@@ -371,6 +384,27 @@ static int synth_sfx(int id)
     return pos;
 }
 
+/* 16kHz -> 48kHz 上采样（3 倍线性插值），写进 g_abuf，返回样本数 */
+static int voice_to_buf(int id)
+{
+    if (id < 0 || id >= VOICE_COUNT) return 0;
+    const short *src = g_voice[id];
+    int n = g_voice_len[id];
+    int outn = 0;
+
+    for (int i = 0; i < n - 1; i++) {
+        if (outn + 3 > ABUF_SAMPLES) break;
+        int a = src[i], b = src[i + 1];
+        s16 v0 = (s16)a;
+        s16 v1 = (s16)((2 * a + b) / 3);
+        s16 v2 = (s16)((a + 2 * b) / 3);
+        g_abuf[outn * 2 + 0] = v0; g_abuf[outn * 2 + 1] = v0; outn++;
+        g_abuf[outn * 2 + 0] = v1; g_abuf[outn * 2 + 1] = v1; outn++;
+        g_abuf[outn * 2 + 0] = v2; g_abuf[outn * 2 + 1] = v2; outn++;
+    }
+    return outn;
+}
+
 static void audio_thread(void *arg)
 {
     (void)arg;
@@ -391,6 +425,31 @@ static void audio_thread(void *arg)
     g_audio_ok = 1;
 
     while (g_audio_run) {
+        int did = 0;
+
+        /* 语音优先：一句一句放，句间留 20ms 自然停顿 */
+        while (g_vq_tail != g_vq_head) {
+            int id = g_vq[g_vq_tail];
+            g_vq_tail = (g_vq_tail + 1) & 15;
+
+            memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
+            int n = voice_to_buf(id);
+            if (n > 0) {
+                memset(&g_aob, 0, sizeof(g_aob));
+                g_aob.buffer = g_abuf;
+                g_aob.buffer_size = ABUF_BYTES;
+                g_aob.data_size = (u64)n * 4;
+                if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&g_aob))) {
+                    AudioOutBuffer *rel = NULL;
+                    u32 cnt = 0;
+                    audoutWaitPlayFinish(&rel, &cnt, 2000000000ULL);
+                    did = 1;
+                }
+            }
+        }
+
+        if (did) { svcSleepThread(20000000ULL); continue; }
+
         int id = g_sfx_req;
         if (id != SFX_NONE) {
             g_sfx_req = SFX_NONE;
@@ -398,15 +457,13 @@ static void audio_thread(void *arg)
             int n = synth_sfx(id);
             if (n > 0) {
                 memset(&g_aob, 0, sizeof(g_aob));
-                g_aob.next = NULL;
                 g_aob.buffer = g_abuf;
                 g_aob.buffer_size = ABUF_BYTES;
                 g_aob.data_size = (u64)n * 4;
-                g_aob.data_offset = 0;
                 if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&g_aob))) {
                     AudioOutBuffer *rel = NULL;
                     u32 cnt = 0;
-                    audoutWaitPlayFinish(&rel, &cnt, 1000000000ULL);
+                    audoutWaitPlayFinish(&rel, &cnt, 2000000000ULL);
                 }
             }
         }
@@ -571,10 +628,14 @@ static void add_point(Game *g, int p)
         g->winner = p;
         if (g->games[p] >= games_needed(g)) {
             g->phase = PH_MATCH;
-            g_sfx_req = SFX_MATCH;
+            voice_enqueue(VC_MATCH);
+            voice_enqueue(p == 0 ? VC_L_WIN : VC_R_WIN);
         } else {
             g->phase = PH_GAME;
-            g_sfx_req = SFX_GAME;
+            int gi = g->gameNo;
+            if (gi < 1) gi = 1;
+            if (gi > 7) gi = 7;
+            voice_enqueue(VC_G1 + (gi - 1));   /* 「第 N 局结束」 */
         }
         vib_send(0.75f);
         g_vib_until = g_frame + 22;
@@ -583,8 +644,13 @@ static void add_point(Game *g, int p)
 
     int ngp0 = is_game_point(g, 0);
     int ngp1 = is_game_point(g, 1);
-    if ((ngp0 && !gp0) || (ngp1 && !gp1)) g_sfx_req = SFX_GP;
-    else                                  g_sfx_req = (p == 0) ? SFX_P1 : SFX_P2;
+    if (ngp0 && !gp0) {
+        voice_enqueue(is_match_point(g, 0) ? VC_L_MP : VC_L_GP);
+    } else if (ngp1 && !gp1) {
+        voice_enqueue(is_match_point(g, 1) ? VC_R_MP : VC_R_GP);
+    } else {
+        g_sfx_req = (p == 0) ? SFX_P1 : SFX_P2;
+    }
 
     vib_pulse();
 }
@@ -771,6 +837,7 @@ int main(int argc, char **argv)
     memset(&g, 0, sizeof(g));
     g.bestOf = 5;
     reset_match(&g);
+    voice_enqueue(VC_START);
 
     while (appletMainLoop()) {
         padUpdate(&pad);
@@ -795,6 +862,7 @@ int main(int argc, char **argv)
             int bo = g.bestOf;
             reset_match(&g);
             g.bestOf = bo;
+            voice_enqueue(VC_START);
         }
 
         u32 stride_bytes = 0;
