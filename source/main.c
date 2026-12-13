@@ -446,7 +446,7 @@ static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int 
 static void draw_serve_bar(const Game *g)
 {
     int srv, team, pw, px, left, n, i;
-    int bar_y = 476, bh = 70, cy;
+    int bar_y = 486, bh = 64, cy;
     char b[128];
 
     if (g->phase != PH_PLAY) return;
@@ -461,11 +461,11 @@ static void draw_serve_bar(const Game *g)
     px = (W - pw) / 2;
     cy = bar_y + bh / 2;
 
-    gfx_round_a(px + 4, bar_y + 8, pw, bh, 35, TH.shadow, 70);
-    gfx_round(px, bar_y, pw, bh, 35, TH.serve);
-    gfx_round(px + 3, bar_y + 3, pw - 6, bh - 6, 32, TH.panel);
+    gfx_round_a(px + 4, bar_y + 8, pw, bh, 32, TH.shadow, 70);
+    gfx_round(px, bar_y, pw, bh, 32, TH.serve);
+    gfx_round(px + 3, bar_y + 3, pw - 6, bh - 6, 29, TH.panel);
 
-    gfx_text_c(W / 2, bar_y + 21, 26, b, TH.serve);
+    gfx_text_c(W / 2, bar_y + 18, 26, b, TH.serve);
 
     /* 箭头指向发球的那一侧 */
     if (left) tri(px + 34, cy - 11, 18, 22, -1, TH.serve);
