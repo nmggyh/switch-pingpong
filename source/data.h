@@ -16,7 +16,14 @@ int  data_append(const char *header, const char *row);
 /* 本机时间字符串 "2026-12-13 23:10"（按东八区） */
 int  data_timestamp(char *buf, int n);
 
-/* 写逐分明细到独立文件 detail_YYYYMMDD_HHMMSS.csv（整段一次写，带 BOM） */
+/* 写逐分明细 / 赛后摘要，文件名分别带 detail_ / summary_ 时间戳 */
 int  data_write_detail(const char *content);
+int  data_write_summary(const char *content);
+
+/* 通用原子写入（不带 BOM），用于设置文件 */
+int  data_write_raw(const char *path, const char *content);
+
+/* 主循环定期调用：SD 恢复后补写失败队列 */
+void data_flush_pending(void);
 
 const char *data_path(void);

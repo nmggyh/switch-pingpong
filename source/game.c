@@ -52,6 +52,14 @@ int game_serving_player(const Game *g)
     return g->srvTeam;
 }
 
+/* 双打接发球员：与发球员同序号的对面选手（A→X→B→Y） */
+int game_receiving_player(const Game *g)
+{
+    int srv = game_serving_player(g);
+    if (g->mode != MODE_DOUBLE) return 1 - g->srvTeam;
+    return (1 - g->srvTeam) * 2 + (srv & 1);
+}
+
 int game_serving_team(const Game *g) { return g->srvTeam; }
 
 /* 这一分打完后推进发球权 */

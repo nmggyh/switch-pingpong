@@ -35,6 +35,7 @@ static volatile int g_audio_stage = 0;
 static volatile unsigned g_audio_err = 0;
 static volatile int g_audio_played = 0;
 static volatile u32 g_rate = ARATE;
+static volatile float g_vol_mul = 1.0f;
 
 static volatile int g_vq[QSIZE];
 static volatile int g_vq_head = 0, g_vq_tail = 0;
@@ -47,6 +48,15 @@ int audio_stage(void) { return g_audio_stage; }
 unsigned audio_err(void) { return g_audio_err; }
 int audio_played(void) { return g_audio_played; }
 int audio_rate(void) { return (int)g_rate; }
+
+void audio_set_volume(int level)
+{
+    static const float mul[4] = { 0.0f, 0.45f, 0.72f, 1.0f };
+    if (level < 0) level = 0;
+    if (level > 3) level = 3;
+    g_vol_mul = mul[level];
+    if (g_vol_mul <= 0.0f) audio_clear();
+}
 
 void audio_speak(int clip)
 {
@@ -121,7 +131,7 @@ static void add_tone(int *pos, float freq, float dur, float vol)
             env *= env;
         }
         float t = (float)i / (float)rate;
-        float v = sinf(2.0f * 3.14159265f * freq * t) * env * vol;
+        float v = sinf(2.0f * 3.14159265f * freq * t) * env * vol * g_vol_mul;
         s16 s = (s16)(v * 32767.0f);
         g_abuf[idx * 2 + 0] = s;
         g_abuf[idx * 2 + 1] = s;
@@ -215,7 +225,7 @@ static int voice_to_buf(int id)
         int i = (int)sp;
         if (i >= n - 1) break;
         float fr = sp - (float)i;
-        int v = (int)((float)src[i] * (1.0f - fr) + (float)src[i + 1] * fr);
+        int v = (int)(((float)src[i] * (1.0f - fr) + (float)src[i + 1] * fr) * g_vol_mul);
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         s16 sv = (s16)v;

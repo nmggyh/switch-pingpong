@@ -30,6 +30,7 @@ int  audio_played(void);
 int  audio_rate(void);
 
 void audio_sfx(int id);
+void audio_set_volume(int level);           /* 0 静音  1 低  2 中  3 高 */
 int  audio_busy(void);                      /* 队列里还有语音没播完 */
 void audio_speak(int clip);                 /* 单段语音入队 */
 void audio_speak_number(int n);             /* 0..21 用数字片段拼 */

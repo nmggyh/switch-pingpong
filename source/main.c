@@ -46,6 +46,9 @@ typedef struct {
     int confirm;        /* 0 关  1 双击确认 */
     int swapFollow;     /* 0 跟屏幕  1 跟选手 */
     int burnin;
+    int volume;         /* 0 关  1 低  2 中  3 高 */
+    int vibrate;        /* 0 关  1 低  2 中  3 高 */
+    int contrast;       /* 0 普通  1 高对比 */
 } Settings;
 
 typedef struct { u32 bg, panel, panel2, text, muted, p1, p2, serve, shadow; } Theme;
@@ -63,12 +66,14 @@ enum { SCR_SETUP = 0, SCR_PLAY, SCR_STATS, SCR_NAME };
 
 static int g_screen = SCR_SETUP;
 static int g_frame = 0;
+static int g_muted = 0;             /* L+R 快捷静音，不写入配置 */
 
 /* 计时 / 提示 */
 static u64 g_swap_at = 0;
 static u64 g_break_at = 0;
 static int g_tick_sec = 99;
 static u64 g_last_point = 0;
+static u64 g_serve_flash_until = 0;   /* 换发球高亮截止 */
 static int g_pend_team = -1;
 static u64 g_pend_at = 0;
 static int g_msg_id = -1;
@@ -116,6 +121,9 @@ static void settings_defaults(void)
     S.confirm = 0;
     S.swapFollow = 0;
     S.burnin = 1;
+    S.volume = 3;
+    S.vibrate = 2;
+    S.contrast = 0;
 }
 
 static void theme_apply(void)
@@ -151,6 +159,25 @@ static void theme_apply(void)
         break;
     }
     TH.serve = (S.theme == 0) ? GFX_RGB(255, 214, 64) : GFX_RGB(214, 146, 0);
+
+    if (S.contrast) {
+        if (S.theme == 0) {
+            TH.bg = GFX_RGB(0, 0, 0);
+            TH.panel = GFX_RGB(12, 12, 12);
+            TH.panel2 = GFX_RGB(64, 64, 64);
+            TH.text = GFX_RGB(255, 255, 255);
+            TH.muted = GFX_RGB(200, 200, 200);
+        } else {
+            TH.bg = GFX_RGB(255, 255, 255);
+            TH.panel = GFX_RGB(255, 255, 255);
+            TH.panel2 = GFX_RGB(176, 176, 176);
+            TH.text = GFX_RGB(0, 0, 0);
+            TH.muted = GFX_RGB(48, 48, 48);
+        }
+        TH.p1 = GFX_RGB(255, 64, 64);
+        TH.p2 = GFX_RGB(0, 190, 255);
+        TH.serve = GFX_RGB(255, 236, 0);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -182,7 +209,10 @@ static void vib_init(void)
 
 static void vib_send(float amp)
 {
+    static const float lvl[4] = { 0.0f, 0.40f, 0.70f, 1.0f };
     if (g_vib_n <= 0) return;
+    amp *= lvl[S.vibrate & 3];
+    if (amp <= 0.0f) return;
     for (int i = 0; i < g_vib_n; i++) {
         g_vib_val[i].amp_low = amp;
         g_vib_val[i].freq_low = 160.0f;
@@ -319,6 +349,55 @@ static int total_points(const Game *g)
     return t > 0 ? t : 0;
 }
 
+/* 赛后摘要指标：直接从逐分明细算，不改明细结构、不加时间戳 */
+typedef struct {
+    int run[2], runCur[2], runTeam, lastGame;
+    int keyWon[2], keyTotal;
+    int srvWon[2], srvTotal[2];
+    int deuceWon[2], deuceTotal;
+} MatchStats;
+
+static void stats_compute(const Game *g, MatchStats *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->runTeam = -1;
+    st->lastGame = -1;
+    int keyAt = g->target - 1;
+
+    for (int i = 0; i < g->logLen; i++) {
+        const PointLog *p = &g->log[i];
+        int team = p->team;
+        int srv = p->server;
+        int before0 = (int)p->s0 - (team == 0 ? 1 : 0);
+        int before1 = (int)p->s1 - (team == 1 ? 1 : 0);
+
+        if (p->game != st->lastGame) {
+            st->run[0] = st->run[1] = 0;
+            st->runCur[0] = st->runCur[1] = 0;
+            st->runTeam = -1;
+            st->lastGame = p->game;
+        }
+        if (st->runTeam == team) st->runCur[team]++;
+        else { st->runCur[team] = 1; st->runTeam = team; }
+        if (st->runCur[team] > st->run[team]) st->run[team] = st->runCur[team];
+
+        if (srv >= 0 && srv <= 1) {
+            st->srvTotal[srv]++;
+            if (srv == team) st->srvWon[srv]++;
+        }
+
+        int deuce = (before0 >= keyAt && before1 >= keyAt);
+        if (deuce) {
+            st->deuceWon[team]++;
+            st->deuceTotal++;
+        } else if ((before0 >= keyAt || before1 >= keyAt) &&
+                   abs(before0 - before1) <= 1) {
+            st->keyWon[team]++;
+            st->keyTotal++;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /*  绘制：通用件                                                        */
 /* ------------------------------------------------------------------ */
@@ -371,6 +450,7 @@ static void draw_topbar(const Game *g)
     gfx_text(40, 12, 34, T(STR_TITLE), TH.text);
     gfx_rect(40, 74, 116, 5, TH.p1);
     gfx_rect(160, 74, 58, 5, TH.p2);
+    if (g_muted) chip(240, 12, T(STR_MUTED), 18, TH.bg, TH.serve);
 
     snprintf(g1, sizeof(g1), T(STR_GAME_FMT), g->gameNo);
     snprintf(b, sizeof(b), "%s · BO%d", g1, g->bestOf);
@@ -463,47 +543,64 @@ static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int 
     }
 }
 
-/* 发球条：谁发、发哪边、本轮还剩几个发球，一眼看全 */
+/* 发球条：谁发、谁接、发哪边、本轮还剩几个发球，一眼看全 */
 static void draw_serve_bar(const Game *g)
 {
-    int srv, team, pw, px, left, n, i;
-    int bar_y = 486, bh = 64, cy;
+    int srv, rcv, team, pw, px, left, n, i;
+    int bar_y = 476, bh = 78, cy;
+    int flash;
     char b[128];
 
     if (g->phase != PH_PLAY) return;
 
     srv = game_serving_player(g);
+    rcv = game_receiving_player(g);
     team = game_serving_team(g);
     left = (team == game_left_team(g));
-    snprintf(b, sizeof(b), T(STR_SERVE_FMT), g->name[srv]);
+    flash = (now_ms() < g_serve_flash_until);
 
-    pw = gfx_text_w(26, b) + 220;
-    if (pw > 760) pw = 760;
+    snprintf(b, sizeof(b), T(STR_SERVE_FMT), g->name[srv]);
+    if (g->mode == MODE_DOUBLE) {
+        char tmp[128];
+        strcat(b, "  ·  ");
+        snprintf(tmp, sizeof(tmp), T(STR_RECEIVE_FMT), g->name[rcv]);
+        strcat(b, tmp);
+    }
+
+    pw = gfx_text_w(24, b) + 250;
+    if (pw > 940) pw = 940;
+    if (pw < 560) pw = 560;
     px = (W - pw) / 2;
     cy = bar_y + bh / 2;
 
-    gfx_round_a(px + 4, bar_y + 8, pw, bh, 32, TH.shadow, 70);
-    gfx_round(px, bar_y, pw, bh, 32, TH.serve);
-    gfx_round(px + 3, bar_y + 3, pw - 6, bh - 6, 29, TH.panel);
+    gfx_round_a(px + 4, bar_y + 8, pw, bh, 34, TH.shadow, 70);
+    gfx_round(px, bar_y, pw, bh, 34, TH.serve);
+    gfx_round(px + 3, bar_y + 3, pw - 6, bh - 6, 31, TH.panel);
+    if (flash) gfx_outline(px, bar_y, pw, bh, 3, TH.serve);
 
-    gfx_text_c(W / 2, bar_y + 18, 26, b, TH.serve);
+    gfx_text_c(W / 2, bar_y + 14, 24, b, TH.serve);
 
-    /* 箭头指向发球的那一侧 */
-    if (left) tri(px + 34, cy - 11, 18, 22, -1, TH.serve);
-    else      tri(px + pw - 52, cy - 11, 18, 22, 1, TH.serve);
-
-    /* 本轮还剩几个发球：● 表示还没用掉 */
+    /* 第二行：本轮剩余发球数 */
     n = game_serve_block(g);
     if (n > 2) n = 2;
     if (n < 1) n = 1;
     {
-        int left_used = game_serve_left(g);
-        int dx = left ? (px + pw - 40 - n * 20) : (px + 40);
+        int used = game_serve_left(g);
+        int used_now = n - used;
+        if (used_now < 0) used_now = 0;
+        char left_s[48];
+        snprintf(left_s, sizeof(left_s), T(STR_SERVE_LEFT_FMT), used);
+        gfx_text_c(W / 2, bar_y + 46, 18, left_s, TH.muted);
+        int dx = W / 2 - n * 11 + 46;
         for (i = 0; i < n; i++) {
-            u32 c = (i < left_used) ? TH.serve : TH.panel2;
-            gfx_round(dx + i * 20, cy - 7, 14, 14, 7, c);
+            u32 c = (i >= used_now) ? TH.serve : TH.panel2;
+            gfx_round(dx + i * 22, bar_y + 50, 14, 14, 7, c);
         }
     }
+
+    /* 箭头指向发球的那一侧 */
+    if (left) tri(px + 34, cy - 11, 18, 22, -1, TH.serve);
+    else      tri(px + pw - 52, cy - 11, 18, 22, 1, TH.serve);
 }
 
 /* ------------------------------------------------------------------ */
@@ -633,7 +730,8 @@ static void draw_play(const Game *g)
 enum {
     R_MODE, R_BESTOF, R_TARGET, R_HANDI_L, R_HANDI_R,
     R_NAME_L, R_NAME_R, R_NAME_L2, R_NAME_R2,
-    R_THEME, R_PALETTE, R_LANG, R_VOICE, R_CONFIRM, R_SWAPKEY, R_BURNIN,
+    R_THEME, R_PALETTE, R_LANG, R_VOICE, R_VOLUME, R_VIBRATE,
+    R_CONFIRM, R_SWAPKEY, R_BURNIN, R_CONTRAST,
     R_START
 };
 
@@ -653,9 +751,12 @@ static int rows_build(int *out)
     out[n++] = R_PALETTE;
     out[n++] = R_LANG;
     out[n++] = R_VOICE;
+    out[n++] = R_VOLUME;
+    out[n++] = R_VIBRATE;
     out[n++] = R_CONFIRM;
     out[n++] = R_SWAPKEY;
     out[n++] = R_BURNIN;
+    out[n++] = R_CONTRAST;
     out[n++] = R_START;
     return n;
 }
@@ -701,6 +802,13 @@ static void row_adjust(int row, int dir)
     case R_VOICE:
         S.voiceMode = (S.voiceMode + dir + 3) % 3;
         break;
+    case R_VOLUME:
+        S.volume = (S.volume + dir + 4) % 4;
+        audio_set_volume(g_muted ? 0 : S.volume);
+        break;
+    case R_VIBRATE:
+        S.vibrate = (S.vibrate + dir + 4) % 4;
+        break;
     case R_CONFIRM:
         S.confirm = S.confirm ? 0 : 1;
         break;
@@ -710,6 +818,9 @@ static void row_adjust(int row, int dir)
     case R_BURNIN:
         S.burnin = S.burnin ? 0 : 1;
         break;
+    case R_CONTRAST:
+        S.contrast = S.contrast ? 0 : 1;
+        break;
     default:
         break;
     }
@@ -718,6 +829,7 @@ static void row_adjust(int row, int dir)
         *np = (*np + dir + ROSTER_N) % ROSTER_N;
     }
     theme_apply();
+    settings_save();
 }
 
 static void row_label(int row, char *buf, int n)
@@ -738,9 +850,12 @@ static void row_label(int row, char *buf, int n)
     case R_PALETTE: snprintf(buf, (size_t)n, "%s", T(STR_PALETTE)); break;
     case R_LANG:    snprintf(buf, (size_t)n, "%s", T(STR_LANG)); break;
     case R_VOICE:   snprintf(buf, (size_t)n, "%s", T(STR_VOICE)); break;
+    case R_VOLUME:  snprintf(buf, (size_t)n, "%s", T(STR_VOLUME)); break;
+    case R_VIBRATE: snprintf(buf, (size_t)n, "%s", T(STR_VIBRATE)); break;
     case R_CONFIRM: snprintf(buf, (size_t)n, "%s", T(STR_CONFIRM)); break;
     case R_SWAPKEY: snprintf(buf, (size_t)n, "%s", T(STR_SWAPKEY)); break;
     case R_BURNIN:  snprintf(buf, (size_t)n, "%s", T(STR_BURNIN)); break;
+    case R_CONTRAST: snprintf(buf, (size_t)n, "%s", T(STR_CONTRAST)); break;
     default:        snprintf(buf, (size_t)n, "%s", T(STR_START)); break;
     }
 }
@@ -781,6 +896,14 @@ static void row_value(int row, char *buf, int n)
         snprintf(buf, (size_t)n, "%s", S.voiceMode == 0 ? T(STR_V_ALL)
                                     : S.voiceMode == 1 ? T(STR_V_KEY) : T(STR_V_OFF));
         break;
+    case R_VOLUME:
+    case R_VIBRATE: {
+        int lv = (row == R_VOLUME) ? S.volume : S.vibrate;
+        snprintf(buf, (size_t)n, "%s", lv == 0 ? T(STR_OFF)
+                                    : lv == 1 ? T(STR_L_LOW)
+                                    : lv == 2 ? T(STR_L_MID) : T(STR_L_HIGH));
+        break;
+    }
     case R_CONFIRM:
         snprintf(buf, (size_t)n, "%s", S.confirm ? T(STR_ON) : T(STR_OFF));
         break;
@@ -790,6 +913,9 @@ static void row_value(int row, char *buf, int n)
         break;
     case R_BURNIN:
         snprintf(buf, (size_t)n, "%s", S.burnin ? T(STR_ON) : T(STR_OFF));
+        break;
+    case R_CONTRAST:
+        snprintf(buf, (size_t)n, "%s", S.contrast ? T(STR_ON) : T(STR_OFF));
         break;
     default:
         buf[0] = 0;
@@ -1280,7 +1406,9 @@ static void draw_curve(const Game *g, int x, int y, int w, int h)
 
 static void draw_stats(const Game *g)
 {
-    char b[128];
+    char b[160];
+    MatchStats st;
+    stats_compute(g, &st);
 
     gfx_clear(TH.bg);
     gfx_rect(0, 0, W, 92, TH.panel);
@@ -1288,6 +1416,7 @@ static void draw_stats(const Game *g)
     gfx_text(40, 12, 34, T(STR_STATS), TH.text);
     gfx_rect(40, 74, 116, 5, TH.p1);
     gfx_rect(160, 74, 58, 5, TH.p2);
+    if (g_muted) chip(240, 12, T(STR_MUTED), 18, TH.bg, TH.serve);
 
     gfx_round(40, 118, 470, 176, 18, TH.panel);
     snprintf(b, sizeof(b), "%d - %d", g->games[0], g->games[1]);
@@ -1308,7 +1437,28 @@ static void draw_stats(const Game *g)
         gfx_text(104, 372 + i * 26, 18, b, g->gs[i][0] > g->gs[i][1] ? TH.p1 : TH.p2);
     }
 
-    draw_curve(g, 540, 118, 700, 448);
+    draw_curve(g, 540, 118, 700, 322);
+
+    /* 赛后一屏摘要 */
+    gfx_round(540, 452, 700, 114, 18, TH.panel);
+    gfx_text(560, 468, 16, T(STR_S_RUN), TH.muted);
+    snprintf(b, sizeof(b), "%s %d   %s %d", T(STR_LEFT), st.run[0], T(STR_RIGHT), st.run[1]);
+    gfx_text(560, 488, 19, b, TH.text);
+
+    gfx_text(900, 468, 16, T(STR_S_KEY), TH.muted);
+    snprintf(b, sizeof(b), "%d/%d  %d/%d", st.keyWon[0], st.keyTotal,
+             st.keyWon[1], st.keyTotal);
+    gfx_text(900, 488, 19, b, TH.text);
+
+    gfx_text(560, 522, 16, T(STR_S_SERVE), TH.muted);
+    snprintf(b, sizeof(b), "%d/%d  %d/%d", st.srvWon[0], st.srvTotal[0],
+             st.srvWon[1], st.srvTotal[1]);
+    gfx_text(560, 542, 19, b, TH.text);
+
+    gfx_text(900, 522, 16, T(STR_S_DEUCE), TH.muted);
+    snprintf(b, sizeof(b), "%d/%d  %d/%d", st.deuceWon[0], st.deuceTotal,
+             st.deuceWon[1], st.deuceTotal);
+    gfx_text(900, 542, 19, b, TH.text);
 
     gfx_rect(40, 600, W - 80, 2, TH.panel2);
     if (g_msg_id >= 0)
@@ -1375,26 +1525,67 @@ static void draw_point_log(const Game *g, int cover, int page, int *pages_out)
     gfx_text_c(W / 2, by + bh - 28, 18, T(STR_DETAIL_HINT), TH.muted);
 }
 
-/* 设置持久化：names[4] 存成 4 行，纯文本 UTF-8 */
+/* 设置持久化：names[4] 存成 4 行，其余参数存 settings.txt */
 static void settings_save(void)
 {
     if (!data_sd_ok()) return;
-    FILE *f = fopen("sdmc:/switch/pingpong/names.txt", "wb");
-    if (!f) return;
-    for (int i = 0; i < 4; i++) fputs(S.names[i], f), fputc('\n', f);
-    fclose(f);
+
+    char names[NAME_MAX * 4 + 8];
+    char cfg[512];
+    names[0] = 0;
+    for (int i = 0; i < 4; i++) {
+        strcat(names, S.names[i]);
+        strcat(names, "\n");
+    }
+    snprintf(cfg, sizeof(cfg),
+             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+             S.mode, S.bestOf, S.target, S.handi[0], S.handi[1],
+             S.theme, S.palette, S.lang, S.voiceMode, S.confirm,
+             S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast);
+
+    data_write_raw("sdmc:/switch/pingpong/names.txt", names);
+    data_write_raw("sdmc:/switch/pingpong/settings.txt", cfg);
 }
 
 static void settings_load(void)
 {
     if (!data_sd_ok()) return;
+
     FILE *f = fopen("sdmc:/switch/pingpong/names.txt", "rb");
+    if (f) {
+        for (int i = 0; i < 4; i++) {
+            if (!fgets(S.names[i], NAME_MAX, f)) break;
+            int len = (int)strlen(S.names[i]);
+            while (len > 0 && (S.names[i][len - 1] == '\n' || S.names[i][len - 1] == '\r'))
+                S.names[i][--len] = 0;
+        }
+        fclose(f);
+    }
+
+    f = fopen("sdmc:/switch/pingpong/settings.txt", "rb");
     if (!f) return;
-    for (int i = 0; i < 4; i++) {
-        if (!fgets(S.names[i], NAME_MAX, f)) break;
-        int len = (int)strlen(S.names[i]);
-        while (len > 0 && (S.names[i][len - 1] == '\n' || S.names[i][len - 1] == '\r'))
-            S.names[i][--len] = 0;
+    char line[256];
+    if (fgets(line, sizeof(line), f)) {
+        int mode, bo, tg, h0, h1, th, pal, lang, voice, conf, swap, burn, vol, vib, con;
+        if (sscanf(line, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+                   &mode, &bo, &tg, &h0, &h1, &th, &pal, &lang, &voice,
+                   &conf, &swap, &burn, &vol, &vib, &con) == 15) {
+            if (mode == MODE_DOUBLE || mode == MODE_SINGLE) S.mode = mode;
+            if (bo == 3 || bo == 5 || bo == 7) S.bestOf = bo;
+            if (tg == 11 || tg == 21) S.target = tg;
+            if (h0 >= 0 && h0 <= 9) S.handi[0] = h0;
+            if (h1 >= 0 && h1 <= 9) S.handi[1] = h1;
+            if (th == 0 || th == 1) S.theme = th;
+            if (pal >= 0 && pal <= 2) S.palette = pal;
+            if (lang == 0 || lang == 1) S.lang = lang;
+            if (voice >= 0 && voice <= 2) S.voiceMode = voice;
+            if (conf == 0 || conf == 1) S.confirm = conf;
+            if (swap == 0 || swap == 1) S.swapFollow = swap;
+            if (burn == 0 || burn == 1) S.burnin = burn;
+            if (vol >= 0 && vol <= 3) S.volume = vol;
+            if (vib >= 0 && vib <= 3) S.vibrate = vib;
+            if (con == 0 || con == 1) S.contrast = con;
+        }
     }
     fclose(f);
 }
@@ -1453,6 +1644,41 @@ static void save_match(void)
     g_msg_id = g_saved ? STR_SAVED : STR_NOSD;
 }
 
+/* 赛后摘要 CSV：与逐分明细分开，方便直接用 Excel 看关键指标 */
+static void save_summary(void)
+{
+    MatchStats st;
+    stats_compute(&G, &st);
+
+    char buf[4096];
+    int tp = total_points(&G);
+    int n = snprintf(buf, sizeof(buf),
+                     "项目,左方,右方,说明\n"
+                     "胜者,%s,%s,局分 %d-%d\n"
+                     "总得分,%d,%d,不含让分\n"
+                     "最长连得,%d,%d,单局内\n"
+                     "关键分,%d,%d,共 %d 分\n"
+                     "发球得分,%d,%d,左 %d 次发球/右 %d 次发球\n"
+                     "平分得分,%d,%d,共 %d 分\n",
+                     G.winner == 0 ? disp_name(&G, 0) : "-",
+                     G.winner == 1 ? disp_name(&G, 1) : "-",
+                     G.games[0], G.games[1],
+                     tp / 2, tp - tp / 2,
+                     st.run[0], st.run[1],
+                     st.keyWon[0], st.keyWon[1], st.keyTotal,
+                     st.srvWon[0], st.srvWon[1], st.srvTotal[0], st.srvTotal[1],
+                     st.deuceWon[0], st.deuceWon[1], st.deuceTotal);
+
+    for (int i = 0; i < G.gsCount && n < (int)sizeof(buf) - 128; i++) {
+        int k = snprintf(buf + n, sizeof(buf) - (size_t)n, "第%d局,%d,%d,局分\n",
+                         i + 1, G.gs[i][0], G.gs[i][1]);
+        if (k <= 0) break;
+        n += k;
+    }
+
+    if (!data_write_summary(buf)) g_msg_id = STR_NOSD;
+}
+
 static void start_match(void)
 {
     memset(&G, 0, sizeof(G));
@@ -1473,6 +1699,7 @@ static void start_match(void)
     g_msg_id = -1;
     g_saved = 0;
     g_last_point = 0;
+    g_serve_flash_until = now_ms() + 1200;
     g_break_at = now_ms();
     g_tick_sec = 99;
 
@@ -1580,9 +1807,10 @@ static void commit_point(int team)
     g_last_point = now_ms();
     g_pend_team = -1;
 
-    before = game_serving_team(&G);
+    before = game_serving_player(&G);
     ev = game_add_point(&G, team);
-    announce(ev, team, before != game_serving_team(&G));
+    if (before != game_serving_player(&G)) g_serve_flash_until = now_ms() + 1600;
+    announce(ev, team, before != game_serving_player(&G));
 
     if (G.phase == PH_GAME) {
         g_break_at = now_ms();
@@ -1619,6 +1847,7 @@ static void do_next_game(void)
 {
     game_next_game(&G);
     g_swap_at = now_ms();
+    g_serve_flash_until = now_ms() + 1200;
     audio_sfx(SFX_SWAP);
     if (S.voiceMode != 2) {
         audio_clear();
@@ -1771,6 +2000,7 @@ static void stats_update(u64 k, PadState *pad)
     if (k & HidNpadButton_X) {
         if (!g_saved) save_match();
         else g_msg_id = STR_SAVED;
+        save_summary();
         audio_sfx(SFX_SET);
     }
 }
@@ -1895,7 +2125,10 @@ int main(int argc, char **argv)
     hidInitializeTouchScreen();
     audio_start();
     data_mount();          /* 早挂 sdmc：比赛结束时再挂有时候来不及 */
-    settings_load();       /* 读入自定义姓名 */
+    settings_load();       /* 读入自定义姓名与全部设置 */
+    i18n_set(S.lang);
+    theme_apply();
+    audio_set_volume(S.volume);
 
     while (appletMainLoop()) {
         u32 stride = 0;
@@ -1920,6 +2153,21 @@ int main(int argc, char **argv)
             } else combo_at = 0;
         }
 
+        /* L+R 同时按住 0.25 秒 → 快捷静音 / 恢复 */
+        {
+            static u64 mute_at = 0;
+            if ((held & HidNpadButton_L) && (held & HidNpadButton_R)) {
+                if (mute_at == 0) mute_at = now_ms();
+                else if (now_ms() - mute_at >= 250) {
+                    mute_at = 0;
+                    g_muted = g_muted ? 0 : 1;
+                    audio_set_volume(g_muted ? 0 : S.volume);
+                    vib_pulse(0.35f, 90);
+                    if (!g_muted) audio_sfx(SFX_SET);
+                }
+            } else mute_at = 0;
+        }
+
         if (k & HidNpadButton_Plus) break;
 
         if ((g_frame & 31) == 0) {
@@ -1935,6 +2183,7 @@ int main(int argc, char **argv)
         touch_poll();
         apply_burnin();
         vib_tick();
+        if ((g_frame & 63) == 0) data_flush_pending();
 
         buf = (u32 *)framebufferBegin(&fb, &stride);
         gfx_set_target(buf, (int)stride / 4, g_fb_w, g_fb_h);

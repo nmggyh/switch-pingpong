@@ -111,6 +111,7 @@ int game_is_game_point(const Game *g, int team);
 int game_is_match_point(const Game *g, int team);
 int game_deciding(const Game *g);
 int game_serving_player(const Game *g);         /* 0..3 */
+int game_receiving_player(const Game *g);       /* 0..3，双打接发球员 */
 int game_serving_team(const Game *g);
 int game_serve_left(const Game *g);             /* 本轮还剩几个发球 */
 int game_serve_block(const Game *g);            /* 本轮的球数：2，平分为 1 */
