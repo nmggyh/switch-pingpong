@@ -1,11 +1,12 @@
 # 乒乓球计分板 · Nintendo Switch 自制程序
 
-一个跑在 Switch 上的原生乒乓球比赛计分系统（libnx / devkitA64），720p 全屏、像素风 UI、手柄直接操作。
+一个跑在 Switch 上的原生乒乓球比赛计分系统（libnx / devkitA64），720p 全屏、中文界面、手柄直接操作。
 
-![对局中](mock_play.png)
-![一局结束](mock_over.png)
+![对局中](mock_cn_play.png)
+![比赛结束](mock_cn_match.png)
 
-> 想先在电脑上试玩？直接双击打开 `preview.html`，规则与界面跟 NRO 完全一致。
+> 界面用 **Noto Sans SC**（SIL OFL 1.1，可自由分发）烘焙成 196KB 位图图集直接编进 NRO，
+> 运行时零字体文件依赖；比分是 7 段数码管手绘，不是字体。
 
 ---
 
@@ -14,10 +15,16 @@
 - **11 分制，净胜 2 分**：10 平后进入 deuce，一直打到一方领先 2 分。
 - **发球自动轮换**：每 2 分换发；10 平后每 1 分换发；每局先发球方交替。
 - **3 / 5 / 7 局可选**（Best of N，先赢 `(N+1)/2` 局）。
-- **局点 / 赛点提示**：临近制胜分时闪烁 `GAME POINT` / `MATCH POINT`。
+- **局点 / 赛点提示**：临近制胜分时闪烁「局点」/「赛点」。
+- **音效**：得分、局点、局末、赛末音效全部在运行时用正弦波合成，**不含任何音频素材、不占体积**；左右两方用不同音高区分。
+- **震动**：得分短促轻震，赢下一局/整场时震动加重。
 - **撤销**：可撤销上一分，包括撤销刚打完的制胜分（回到局点前）。
 - **重置本局 / 重开整场**。
 - 单打、双打通用（按两队计分）。
+
+> **音频的已知限制**：从「相册」入口（hbmenu / applet 模式）启动时，Switch 可能不授予音频设备，
+> 此时程序会自动静音运行、不报错、不卡顿。想要声音，用 **title-override** 方式启动
+> （长按 R 点主界面的游戏图标进 hbmenu，或做成 NSP forwarder）。
 
 ## 操作（Joy-Con / Pro 手柄 / 掌机）
 
@@ -37,7 +44,8 @@
 
 ## 构建
 
-本仓库**不附带预编译的 `.nro`**，需要用 devkitPro 编译。两条路，任选其一。
+项目已通过云端流水线编译出可用的 `pingpong.nro`（当前构建：中文界面 + 音效 + 震动）。
+改代码后重新出包有两条路。
 
 ### 方式 A：云端编译（不用在本机装任何东西）
 
@@ -115,34 +123,51 @@ nxlink -s pingpong.nro
 
 ## 自定义
 
-- **选手名**：`source/main.c` 中的 `NAME[2]`。
+- **队名**：`source/main.c` 中的 `NAME[2]`（默认「左方」「右方」）。
 - **配色**：`C_P1` / `C_P2` 等颜色宏（左方红、右方青）。
 - **默认局数**：`main()` 里的 `g.bestOf = 5;`。
 - **每局分数**：`reset_match()` 里的 `g->target = 11;`。
+- **音效音量/音高**：`synth_sfx()` 里每条 `add_tone(频率, 时长, 音量)`。
+- **震动强弱**：`vib_pulse()` 的 `0.55f`（普通得分）与 `add_point()` 里的 `0.75f`（赢局）。
+
+### 改界面文字（重要）
+
+界面文字不是用系统字体渲染的，而是预先烘焙成位图图集。所以**新增界面文字时必须重跑烘焙**，否则新字会显示为空白：
+
+1. 在 `tools/bake_font.py` 的 `CHARSET` 里加上要用的字（或整段文案）。
+2. `python tools/bake_font.py` → 重新生成 `source/font_atlas.h` 与 `atlas_preview.png`。
+3. `python tools/mock_cn.py` → 生成中文效果图，确认排版没挤没裁。
+4. 重新编译。
+
+字号以 `ATLAS_EM = 44` 为基准缩放，所以同一个字在 18 / 22 / 26 / 30 / 34 / 52 号下由运行时双线性缩放得到并缓存，不需要为每个字号单独烘焙。
 
 ## 目录结构
 
 ```
-Makefile                    构建脚本（devkitPro 官方模板）
-.github/workflows/build.yml 云端编译（GitHub Actions → 自动产出 pingpong.nro）
-icon.jpg                    256×256 应用图标
-source/main.c               全部逻辑与渲染
-source/font5x7.h            5×7 点阵字体（由 tools/genfont.py 生成）
-tools/genfont.py            字体生成器（改字形后重跑）
-tools/build_preview.py      生成浏览器预览页 preview.html
-tools/mock.py               按 C 相同坐标渲染布局校验图
-tools/test_rules.py         计分规则断言测试
-preview.html                浏览器可试玩版
+Makefile                     构建脚本（devkitPro 官方模板，链接 -lnx -lm）
+.github/workflows/build.yml  云端编译（GitHub Actions → 自动产出 pingpong.nro）
+icon.jpg                     256×256 应用图标
+source/main.c                全部逻辑、渲染、音效合成、震动
+source/font_atlas.h          中文字形图集（196KB 位图，由 bake_font.py 生成）
+assets/fonts/NotoSansSC-*.otf 字体源文件 + OFL 许可证（不参与编译，仅供重新烘焙）
+tools/bake_font.py           字体烘焙：TTF/OTF → 字形图集 + 度量
+tools/mock_cn.py             用同一套图集渲染整屏中文效果图（真机预览的可靠替代）
+tools/test_rules.py          计分规则断言测试
+preview.html                 规则演示版（旧版英文界面，仅用于验证计分逻辑）
+tools/mock.py                旧版英文界面布局校验（已由 mock_cn.py 取代）
 ```
 
 ## 已验证内容
 
 - `python tools/test_rules.py`：发球轮换、10 平每球换发、净胜 2 分、局数判定、撤销、下一局换发方，全部通过。
-- `tools/mock.py` + 逐段像素采样：7 段数码管 0–9 编码与布局坐标校验通过。
-- `preview.html` 已在 Chromium 无头模式实际渲染确认（见 `preview_shot.png`）。
+- 7 段数码管 0–9 编码：逐段像素采样校验，坐标与编码无误。
+- 字形图集：136 字形，逐字渲染检查无裁切、无粘连；界面用到的 60 个字符全部覆盖（脚本自检）。
+- 中文整屏效果图由 `mock_cn.py` 用**与 C 端完全相同的位图和度量**渲染，即真机预期效果。
+- 云端编译产物 `pingpong.nro`（425KB）结构校验：NRO 分段链自洽、图标 JPEG 正常、NACP 标题/作者正确、中文字符串已嵌入。
 
 ## 限制
 
 - 必须运行在**已破解（CFW，如 Atmosphère）**的 Switch 上，通过 hbmenu 启动；官方系统无法安装自制程序。
+- **音频在 applet 模式（相册入口）可能被系统拒绝**，此时静音运行不报错；要声音请用 title-override 方式启动。
 - 界面按 **1280×720** 设计；若要 1080p，需要同时改 `W/H` 并微调各处坐标。
 - 双打按“两队”计分与轮换；如需严格四人轮转发球，可在状态机里扩展发球序列。
