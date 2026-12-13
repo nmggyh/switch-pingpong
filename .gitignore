@@ -1,0 +1,8 @@
+build/
+*.nro
+*.nacp
+*.elf
+*.nsp
+*.nso
+*.npdm
+tools/_check.js
