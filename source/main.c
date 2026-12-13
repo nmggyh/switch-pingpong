@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <malloc.h>
 
 #include "font_atlas.h"
 #include "voice_data.h"
@@ -313,6 +314,12 @@ static volatile int g_sfx_req = SFX_NONE;
 static volatile int g_audio_ok = 0;
 static volatile int g_audio_run = 1;
 
+/* 音频自检：0=未启动 1=已就绪 2=audoutInitialize 失败 3=OpenAudioOut 失败
+   4=缓冲被拒 5=线程没起来 */
+static volatile int g_audio_stage = 0;
+static volatile unsigned g_audio_err = 0;
+static volatile int g_audio_played = 0;
+
 static Thread g_ath;
 static u8 *g_astack = NULL;
 static int g_ath_started = 0;
@@ -405,24 +412,55 @@ static int voice_to_buf(int id)
     return outn;
 }
 
+/* 把已经填好的 g_abuf 前 samples 个立体声样本送进音频设备并等播完 */
+static void audio_send(int samples)
+{
+    if (samples <= 0) return;
+
+    memset(&g_aob, 0, sizeof(g_aob));
+    g_aob.next = NULL;
+    g_aob.buffer = g_abuf;
+    g_aob.buffer_size = ABUF_BYTES;
+    g_aob.data_size = (u64)samples * 4;
+    g_aob.data_offset = 0;
+
+    Result rc = audoutAppendAudioOutBuffer(&g_aob);
+    if (R_FAILED(rc)) {
+        if (g_audio_stage == 1) { g_audio_stage = 4; g_audio_err = (unsigned)rc; }
+        return;
+    }
+
+    AudioOutBuffer *rel = NULL;
+    u32 cnt = 0;
+    audoutWaitPlayFinish(&rel, &cnt, 2000000000ULL);
+    g_audio_played++;
+}
+
 static void audio_thread(void *arg)
 {
     (void)arg;
 
     Result rc = audoutInitialize();
-    if (R_FAILED(rc)) return;
+    if (R_FAILED(rc)) {
+        g_audio_err = (unsigned)rc;
+        g_audio_stage = 2;
+        return;
+    }
 
     u32 rate = 0, chans = 0;
     PcmFormat fmt;
     AudioOutState st;
     rc = audoutOpenAudioOut(NULL, NULL, ARATE, 2, &rate, &chans, &fmt, &st);
     if (R_FAILED(rc)) {
+        g_audio_err = (unsigned)rc;
+        g_audio_stage = 3;
         audoutExit();
         return;
     }
 
     audoutStartAudioOut();
     g_audio_ok = 1;
+    g_audio_stage = 1;
 
     while (g_audio_run) {
         int did = 0;
@@ -435,16 +473,8 @@ static void audio_thread(void *arg)
             memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
             int n = voice_to_buf(id);
             if (n > 0) {
-                memset(&g_aob, 0, sizeof(g_aob));
-                g_aob.buffer = g_abuf;
-                g_aob.buffer_size = ABUF_BYTES;
-                g_aob.data_size = (u64)n * 4;
-                if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&g_aob))) {
-                    AudioOutBuffer *rel = NULL;
-                    u32 cnt = 0;
-                    audoutWaitPlayFinish(&rel, &cnt, 2000000000ULL);
-                    did = 1;
-                }
+                audio_send(n);
+                did = 1;
             }
         }
 
@@ -455,17 +485,7 @@ static void audio_thread(void *arg)
             g_sfx_req = SFX_NONE;
             memset(g_abuf, 0, (size_t)ABUF_SAMPLES * 4);
             int n = synth_sfx(id);
-            if (n > 0) {
-                memset(&g_aob, 0, sizeof(g_aob));
-                g_aob.buffer = g_abuf;
-                g_aob.buffer_size = ABUF_BYTES;
-                g_aob.data_size = (u64)n * 4;
-                if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&g_aob))) {
-                    AudioOutBuffer *rel = NULL;
-                    u32 cnt = 0;
-                    audoutWaitPlayFinish(&rel, &cnt, 2000000000ULL);
-                }
-            }
+            if (n > 0) audio_send(n);
         }
         svcSleepThread(1000000ULL);
     }
@@ -756,6 +776,31 @@ static void draw_overlay(const Game *g)
     }
 }
 
+/* 音频自检条：把音频子系统的真实状态直接画在屏幕上，
+   这样"有没有声音"不用靠猜——能看到卡在哪一步 */
+static void draw_audio_status(void)
+{
+    char b[112];
+    int st = g_audio_stage;
+
+    if (st == 1 && g_audio_err == 0) {
+        snprintf(b, sizeof(b), "音频 就绪 · 已播 %d 次", (int)g_audio_played);
+        draw_text(40, 676, 18, b, C_MUTED);
+    } else if (st == 1) {
+        snprintf(b, sizeof(b), "音频已开 但送数据被拒 0x%08X", g_audio_err);
+        draw_text(40, 676, 18, b, C_SERVE);
+    } else if (st == 0) {
+        draw_text(40, 676, 18, "音频 启动中", C_MUTED);
+    } else if (st == 5) {
+        draw_text(40, 676, 18, "音频线程没启动", C_SERVE);
+    } else {
+        snprintf(b, sizeof(b), "音频不可用 0x%08X", g_audio_err);
+        draw_text(40, 676, 18, b, C_SERVE);
+        const char *h = "长按 R 从已装游戏进入";
+        draw_text(W - 40 - (int)(text_width_f(18, h) + 0.5f), 676, 18, h, C_MUTED);
+    }
+}
+
 static void draw(const Game *g)
 {
     g_frame++;
@@ -799,7 +844,9 @@ static void draw(const Game *g)
     /* 底部操作条 */
     fill_rect(40, 612, W - 80, 2, C_PANEL2);
     draw_text_center(W / 2, 632, 18,
-        "A / B 加分    X 撤销    Y 本局    − 重开    + 退出", C_MUTED);
+        "A / B 加分    X 撤销    Y 本局    − 重开    + 退出    ZL 试听音效", C_MUTED);
+
+    draw_audio_status();
 
     if (g->phase != PH_PLAY) draw_overlay(g);
 
@@ -826,11 +873,15 @@ int main(int argc, char **argv)
 
     vib_init();
 
-    g_astack = (u8 *)malloc(0x8000);
+    /* 页对齐的独立栈：threadCreate 对栈有对齐要求，用 malloc 的 16 字节对齐
+       在部分环境下会让线程创建失败（那就会一声不响地没有音频） */
+    g_astack = (u8 *)memalign(0x1000, 0x10000);
     if (g_astack &&
-        R_SUCCEEDED(threadCreate(&g_ath, audio_thread, NULL, g_astack, 0x8000, 0x2C, -2)) &&
+        R_SUCCEEDED(threadCreate(&g_ath, audio_thread, NULL, g_astack, 0x10000, 0x2C, -2)) &&
         R_SUCCEEDED(threadStart(&g_ath))) {
         g_ath_started = 1;
+    } else {
+        g_audio_stage = 5;
     }
 
     Game g;
@@ -856,6 +907,8 @@ int main(int argc, char **argv)
 
         if (k & HidNpadButton_X) undo(&g);
         if (k & HidNpadButton_Y) reset_points(&g);
+        if (k & HidNpadButton_ZL) g_sfx_req = SFX_GP;        /* 试听音效 */
+        if (k & HidNpadButton_ZR) voice_enqueue(VC_START);   /* 试听语音 */
         if (k & HidNpadButton_L) cycle_best_of(&g, -1);
         if (k & HidNpadButton_R) cycle_best_of(&g, +1);
         if (k & HidNpadButton_Minus) {
