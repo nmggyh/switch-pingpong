@@ -314,11 +314,12 @@ static volatile int g_sfx_req = SFX_NONE;
 static volatile int g_audio_ok = 0;
 static volatile int g_audio_run = 1;
 
-/* 音频自检：0=未启动 1=已就绪 2=audoutInitialize 失败 3=OpenAudioOut 失败
+/* 音频自检：0=未启动 1=已就绪 2=audoutInitialize 失败 3=StartAudioOut 失败
    4=缓冲被拒 5=线程没起来 */
 static volatile int g_audio_stage = 0;
 static volatile unsigned g_audio_err = 0;
 static volatile int g_audio_played = 0;
+static volatile u32 g_rate = 48000;   /* 由设备回读的实际采样率 */
 
 static Thread g_ath;
 static u8 *g_astack = NULL;
@@ -326,9 +327,10 @@ static int g_ath_started = 0;
 
 static void add_tone(int *pos, float freq, float dur, float vol)
 {
-    int n = (int)(dur * (float)ARATE);
+    int rate = (int)g_rate;
+    int n = (int)(dur * (float)rate);
     int start = *pos;
-    int atk = (int)(0.006f * (float)ARATE);
+    int atk = (int)(0.006f * (float)rate);
     if (atk < 1) atk = 1;
 
     for (int i = 0; i < n; i++) {
@@ -343,7 +345,7 @@ static void add_tone(int *pos, float freq, float dur, float vol)
             env = (1.0f - u);
             env *= env;
         }
-        float t = (float)i / (float)ARATE;
+        float t = (float)i / (float)rate;
         float v = sinf(2.0f * 3.14159265f * freq * t) * env * vol;
         s16 s = (s16)(v * 32767.0f);
         g_abuf[idx * 2 + 0] = s;
@@ -366,23 +368,23 @@ static int synth_sfx(int id)
         break;
     case SFX_GP:
         add_tone(&pos, 987.8f, 0.11f, 0.22f);
-        pos += ARATE / 100;
+        pos += (int)g_rate / 100;
         add_tone(&pos, 1318.5f, 0.20f, 0.22f);
         break;
     case SFX_GAME:
         add_tone(&pos, 784.0f, 0.11f, 0.22f);
-        pos += ARATE / 100;
+        pos += (int)g_rate / 100;
         add_tone(&pos, 987.8f, 0.11f, 0.22f);
-        pos += ARATE / 100;
+        pos += (int)g_rate / 100;
         add_tone(&pos, 1318.5f, 0.26f, 0.22f);
         break;
     case SFX_MATCH:
         add_tone(&pos, 659.3f, 0.11f, 0.20f);
-        pos += ARATE / 100;
+        pos += (int)g_rate / 100;
         add_tone(&pos, 784.0f, 0.11f, 0.20f);
-        pos += ARATE / 100;
+        pos += (int)g_rate / 100;
         add_tone(&pos, 987.8f, 0.11f, 0.20f);
-        pos += ARATE / 100;
+        pos += (int)g_rate / 100;
         add_tone(&pos, 1318.5f, 0.38f, 0.24f);
         break;
     default:
@@ -391,23 +393,28 @@ static int synth_sfx(int id)
     return pos;
 }
 
-/* 16kHz -> 48kHz 上采样（3 倍线性插值），写进 g_abuf，返回样本数 */
+/* 16kHz 语音片段 → 设备采样率（48kHz），线性插值，写进 g_abuf */
 static int voice_to_buf(int id)
 {
     if (id < 0 || id >= VOICE_COUNT) return 0;
     const short *src = g_voice[id];
     int n = g_voice_len[id];
+    if (n < 2) return 0;
+
+    const double step = 16000.0 / (double)g_rate;   /* 每个输出样本跨过的源样本数 */
     int outn = 0;
 
-    for (int i = 0; i < n - 1; i++) {
-        if (outn + 3 > ABUF_SAMPLES) break;
-        int a = src[i], b = src[i + 1];
-        s16 v0 = (s16)a;
-        s16 v1 = (s16)((2 * a + b) / 3);
-        s16 v2 = (s16)((a + 2 * b) / 3);
-        g_abuf[outn * 2 + 0] = v0; g_abuf[outn * 2 + 1] = v0; outn++;
-        g_abuf[outn * 2 + 0] = v1; g_abuf[outn * 2 + 1] = v1; outn++;
-        g_abuf[outn * 2 + 0] = v2; g_abuf[outn * 2 + 1] = v2; outn++;
+    for (double sp = 0.0; outn < ABUF_SAMPLES; sp += step) {
+        int i = (int)sp;
+        if (i >= n - 1) break;
+        double fr = sp - (double)i;
+        int v = (int)((double)src[i] * (1.0 - fr) + (double)src[i + 1] * fr);
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        s16 sv = (s16)v;
+        g_abuf[outn * 2 + 0] = sv;
+        g_abuf[outn * 2 + 1] = sv;
+        outn++;
     }
     return outn;
 }
@@ -440,6 +447,10 @@ static void audio_thread(void *arg)
 {
     (void)arg;
 
+    /* 注意：audoutInitialize() 内部已经打开了默认输出设备
+       （DeviceOut / 48kHz / 立体声 / s16）。**不能**再调
+       audoutOpenAudioOut(NULL, NULL, ...) ——它的两个设备名参数是 0x100 字节
+       缓冲区，传 NULL 会让内核返回 0xD401（invalid current memory）。 */
     Result rc = audoutInitialize();
     if (R_FAILED(rc)) {
         g_audio_err = (unsigned)rc;
@@ -447,10 +458,10 @@ static void audio_thread(void *arg)
         return;
     }
 
-    u32 rate = 0, chans = 0;
-    PcmFormat fmt;
-    AudioOutState st;
-    rc = audoutOpenAudioOut(NULL, NULL, ARATE, 2, &rate, &chans, &fmt, &st);
+    g_rate = audoutGetSampleRate();
+    if (g_rate < 8000) g_rate = ARATE;
+
+    rc = audoutStartAudioOut();
     if (R_FAILED(rc)) {
         g_audio_err = (unsigned)rc;
         g_audio_stage = 3;
@@ -458,7 +469,6 @@ static void audio_thread(void *arg)
         return;
     }
 
-    audoutStartAudioOut();
     g_audio_ok = 1;
     g_audio_stage = 1;
 
@@ -784,7 +794,8 @@ static void draw_audio_status(void)
     int st = g_audio_stage;
 
     if (st == 1 && g_audio_err == 0) {
-        snprintf(b, sizeof(b), "音频 就绪 · 已播 %d 次", (int)g_audio_played);
+        snprintf(b, sizeof(b), "音频 %u kHz · 已播 %d 次",
+                 (unsigned)((g_rate + 500) / 1000), (int)g_audio_played);
         draw_text(40, 676, 18, b, C_MUTED);
     } else if (st == 1) {
         snprintf(b, sizeof(b), "音频已开 但送数据被拒 0x%08X", g_audio_err);
@@ -794,7 +805,7 @@ static void draw_audio_status(void)
     } else if (st == 5) {
         draw_text(40, 676, 18, "音频线程没启动", C_SERVE);
     } else {
-        snprintf(b, sizeof(b), "音频不可用 0x%08X", g_audio_err);
+        snprintf(b, sizeof(b), "音频不可用 0x%08X 阶段 %d", g_audio_err, st);
         draw_text(40, 676, 18, b, C_SERVE);
         const char *h = "长按 R 从已装游戏进入";
         draw_text(W - 40 - (int)(text_width_f(18, h) + 0.5f), 676, 18, h, C_MUTED);
