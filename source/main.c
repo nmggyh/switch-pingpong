@@ -872,8 +872,8 @@ static void draw_name_editor(void)
 
     if (g_edit_mode == 0) {
         /* 字母盘 26 键，6 列 */
-        int cols = 6, cw = 150, ch = 62, x0 = 70, y0 = 312;
-        gfx_text(64, 292, 18, T(STR_PY_HINT), TH.muted);
+        int cols = 6, cw = 150, ch = 54, x0 = 70, y0 = 322;
+        gfx_text(64, 288, 18, T(STR_PY_HINT), TH.muted);
         for (int i = 0; i < 26; i++) {
             int cx = x0 + (i % cols) * cw;
             int cy = y0 + (i / cols) * ch;
@@ -886,12 +886,12 @@ static void draw_name_editor(void)
         }
     } else {
         /* 候选字网格 4 列 × 3 行，ZL/ZR 翻页 */
-        int cols = 4, cw = 270, ch = 74, x0 = 80, y0 = 312;
+        int cols = 4, cw = 270, ch = 74, x0 = 80, y0 = 322;
         int pages = (ncand + CAND_PER_PAGE - 1) / CAND_PER_PAGE;
         if (pages < 1) pages = 1;
         if (g_cand_page >= pages) g_cand_page = pages - 1;
         snprintf(b, sizeof(b), "%d/%d", g_cand_page + 1, pages);
-        gfx_text_r(W - 70, 292, 20, b, TH.muted);
+        gfx_text_r(W - 70, 288, 20, b, TH.muted);
         if (!ncand) gfx_text(80, 420, 24, T(STR_NO_CAND), TH.serve);
         for (int k = 0; k < CAND_PER_PAGE; k++) {
             int ci = g_cand_page * CAND_PER_PAGE + k;
@@ -1138,7 +1138,7 @@ static void draw_point_log(const Game *g, int cover, int page, int *pages_out)
     int start = page * per;
     for (int k = 0; k < per && start + k < total; k++) {
         const PointLog *p = &g->log[start + k];
-        int yy = by + 100 + k * 30;
+        int yy = by + 96 + k * 28;
         char b[32];
         snprintf(b, sizeof(b), "%d·%d", (int)p->game, (int)p->no);
         gfx_text(c1, yy, 18, b, TH.muted);
