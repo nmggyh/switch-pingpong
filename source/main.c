@@ -100,6 +100,7 @@ static int g_fb_w = 1280, g_fb_h = 720;
 static u64 now_ms(void) { return svcGetSystemTick() / 19200ULL; }
 
 static void settings_save(void);
+static const char *player_name(int slot);
 
 static void settings_defaults(void)
 {
