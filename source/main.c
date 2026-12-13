@@ -267,6 +267,18 @@ static int team_left(const Game *g)
 
 static int team_right(const Game *g) { return 1 - team_left(g); }
 
+/* 本场实际打出的球数（不含让分、不把「每局开局」算成一球） */
+static int total_points(const Game *g)
+{
+    int t = 0;
+    int cur = (g->phase == PH_PLAY || g->phase == PH_SWAP) ? 1 : 0;
+
+    for (int i = 0; i < g->gsCount; i++) t += g->gs[i][0] + g->gs[i][1];
+    if (cur) t += g->s[0] + g->s[1];
+    t -= (g->gsCount + cur) * (g->handicap[0] + g->handicap[1]);
+    return t > 0 ? t : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /*  绘制：通用件                                                        */
 /* ------------------------------------------------------------------ */
@@ -808,7 +820,7 @@ static void draw_stats(const Game *g)
         snprintf(b, sizeof(b), "%s %s", disp_name(g, g->winner), T(STR_WINS));
         gfx_text_c(275, 226, 24, b, g->winner == 0 ? TH.p1 : TH.p2);
     }
-    snprintf(b, sizeof(b), T(STR_TOTAL_FMT), g->curveLen > 0 ? g->curveLen - 1 : 0);
+    snprintf(b, sizeof(b), T(STR_TOTAL_FMT), total_points(g));
     gfx_text_c(275, 260, 18, b, TH.muted);
 
     gfx_round(40, 312, 470, 254, 18, TH.panel);
@@ -856,7 +868,7 @@ static void save_match(void)
              games,
              G.games[0], G.games[1],
              G.winner >= 0 ? disp_name(&G, G.winner) : "-",
-             G.curveLen > 0 ? G.curveLen - 1 : 0);
+             total_points(&G));
 
     g_saved = data_append("时间,模式,局数,分制,让分左,让分右,左方,右方,各局比分,局分,胜者,总得分", row);
     g_msg_id = g_saved ? STR_SAVED : STR_NOSD;
