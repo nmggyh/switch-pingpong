@@ -113,6 +113,7 @@ void game_reset(Game *g)
     g->flip = 0;
     g->decidedDone = 0;
     g->histLen = 0;
+    g->pauseUsed[0] = g->pauseUsed[1] = 0;   /* 暂停每场一次，开赛清零（不进比分快照） */
     g->gsCount = 0;
     memset(g->gs, 0, sizeof(g->gs));
 
@@ -315,4 +316,18 @@ void game_reset_points(Game *g)
     g->deuce = 0;
     g->deuceFrom = 0;
     start_serve_block(g, game_first_server(g));   /* 本局重来，发球也回到开局 */
+}
+
+/* 回退到「第 target_log 条记录发生之前」的状态。
+ * 实现方式：反复 game_undo 直到 logLen 降到 target_log。
+ * 仅在本局内有效（game_next_game 会清空 hist）。成功返回 1。 */
+int game_restore_to_log(Game *g, int target_log)
+{
+    if (target_log < 0) target_log = 0;
+    if (target_log >= g->logLen) return 0;   /* 没有可回退的 */
+    while (g->histLen > 0 && g->logLen > target_log)
+        game_undo(g);
+    /* 撤销可能把 phase 从 PLAY 拉回 PLAY，确保停在可继续记分的状态 */
+    if (g->phase == PH_SWAP) g->phase = PH_PLAY;
+    return 1;
 }

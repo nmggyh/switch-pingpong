@@ -97,12 +97,15 @@ typedef struct {
 
     int logLen;
     PointLog log[GAME_MAX_POINTS];
+
+    unsigned char pauseUsed[2];  /* 白牌暂停：每方每场是否已用 0/1 */
 } Game;
 
 void game_reset(Game *g);                       /* 清空、回到第一局 */
 void game_reset_points(Game *g);                /* 本局清零（可撤销） */
 GameEvent game_add_point(Game *g, int team);
 void game_undo(Game *g);
+int  game_restore_to_log(Game *g, int target_log);  /* 回退到第 target_log 条记录发生前 */
 void game_next_game(Game *g);                   /* 从 PH_GAME 进入 PH_SWAP */
 void game_finish_swap(Game *g);                 /* PH_SWAP → PH_PLAY */
 

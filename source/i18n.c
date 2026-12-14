@@ -116,7 +116,24 @@ static const Str g_str[STR_CNT] = {
     /* 101 STR_S_KEY       */ { "关键分", "Key points" },
     /* 102 STR_S_SERVE     */ { "发球得分", "Serve points" },
     /* 103 STR_S_DEUCE     */ { "平分得分", "Deuce points" },
-    /* 104 STR_EXPORT_SUMMARY */ { "X 导出摘要", "X export summary" }
+    /* 104 STR_EXPORT_SUMMARY */ { "X 导出摘要", "X export summary" },
+    /* 105 STR_PRESET         */ { "开局模板", "Preset" },
+    /* 106 STR_PRESET_N       */ { "模板 %d", "Preset %d" },
+    /* 107 STR_PRESET_SAVE    */ { "A 保存", "A save" },
+    /* 108 STR_PRESET_LOAD    */ { "Y 套用", "Y load" },
+    /* 109 STR_PRESET_SAVED   */ { "已保存模板", "Preset saved" },
+    /* 110 STR_PRESET_LOADED  */ { "已套用模板", "Preset loaded" },
+    /* 111 STR_PAUSE          */ { "暂停", "Timeout" },
+    /* 112 STR_PAUSE_BY       */ { "%s 请求暂停", "%s requests timeout" },
+    /* 113 STR_PAUSE_HINT     */ { "A 结束暂停 · 倒计时中禁止记分", "A end timeout · scoring locked" },
+    /* 114 STR_PAUSE_USED     */ { "已用", "used" },
+    /* 115 STR_PAUSE_AVAIL    */ { "可用", "available" },
+    /* 116 STR_WHITE_CARD     */ { "白牌", "White card" },
+    /* 117 STR_PAUSE_DONE     */ { "暂停次数已用完", "No timeout left" },
+    /* 118 STR_ROLLBACK       */ { "回退到该分", "Roll back here" },
+    /* 119 STR_ROLLBACK_HINT  */ { "↑↓ 选分  A 回退  B 返回", "↑↓ select  A rollback  B back" },
+    /* 120 STR_ROLLBACK_ENTRY */ { "A 回退", "A rollback" },
+    /* 121 STR_ROLLBACK_EMPTY */ { "本局暂无可回退的分", "No points to roll back" }
 };
 
 static int g_lang = 0;
