@@ -51,6 +51,7 @@ typedef struct {
     int contrast;       /* 0 普通  1 高对比 */
     int colorSel[2];    /* 队色在色板中的下标，-1 = 跟随主题配色 */
     int prematch;       /* 1 = 开赛前走选色/猜先流程 */
+    int scoreStyle;     /* 比分样式 0 数码管 1 大数字 2 翻页牌 3 卡片局分 4 极简 */
 } Settings;
 
 typedef struct { u32 bg, panel, panel2, text, muted, p1, p2, serve, shadow; } Theme;
@@ -75,6 +76,7 @@ static u64 g_swap_at = 0;
 static u64 g_break_at = 0;
 static int g_tick_sec = 99;
 static u64 g_last_point = 0;
+static int g_last_pt_team = -1;       /* 最近得分方：翻页牌动效用 */
 static u64 g_serve_flash_until = 0;   /* 换发球高亮截止 */
 static int g_pend_team = -1;
 static u64 g_pend_at = 0;
@@ -161,6 +163,7 @@ static void settings_defaults(void)
     S.contrast = 0;
     S.colorSel[0] = S.colorSel[1] = -1;   /* 跟随主题配色 */
     S.prematch = 1;
+    S.scoreStyle = 0;
 }
 
 /* 队色板：6 个主色 + 白（白球比赛选白会给出提示） */
@@ -567,6 +570,51 @@ static void panel_names(const Game *g, int team, int x, int y, int size)
     }
 }
 
+/* 比分数字：按 S.scoreStyle 分支。sx/sy 为区域左上，dw/dh 为单个数字格，gap 为间距。
+   accent 为本队色；flip_team>=0 且刚得分时翻页牌播放翻页动效。 */
+static void draw_score_digits(int score, int sx, int sy, int dw, int dh, int gap,
+                              u32 accent, int flip)
+{
+    int d0 = score / 10, d1 = score % 10;
+    int st = S.scoreStyle;
+
+    if (st == 1 || st == 3 || st == 4) {
+        /* 矢量大数字 / 卡片局分：用粗体字形，字号按格高给 */
+        int sz = dh * 72 / 100;
+        if (sz > 150) sz = 150;
+        char b[8];
+        int cy = sy + (dh - sz) / 2 - 4;
+        if (st == 3) {   /* 卡片：先垫一层深色卡 */
+            gfx_round(sx - 8, sy + 4, dw * 2 + gap + 16, dh - 8, 16, TH.panel2);
+        }
+        snprintf(b, sizeof(b), "%d", d0);
+        gfx_text_c(sx + dw / 2, cy, sz, b, accent);
+        snprintf(b, sizeof(b), "%d", d1);
+        gfx_text_c(sx + dw + gap + dw / 2, cy, sz, b, accent);
+    } else if (st == 2) {
+        /* 翻页记分牌：每格画翻页卡，中间一条翻页缝，得分翻动 */
+        int i, x[2], dig[2];
+        dig[0] = d0; dig[1] = d1; x[0] = sx; x[1] = sx + dw + gap;
+        for (i = 0; i < 2; i++) {
+            int deg = flip ? (int)(38 * (float)(now_ms() % 260) / 260.0f) : 0;
+            int hh = dh - deg;
+            int yy = sy + (dh - hh) / 2;
+            char b[8];
+            gfx_round(x[i] + 2, yy + 3, dw - 4, hh, 12, TH.shadow);
+            gfx_round(x[i], yy, dw - 4, hh, 12, TH.panel2);
+            gfx_outline(x[i], yy, dw - 4, hh, 2, accent);
+            gfx_rect(x[i] + 4, yy + hh / 2 - 2, dw - 12, 4, TH.bg);  /* 翻页缝 */
+            snprintf(b, sizeof(b), "%d", dig[i]);
+            gfx_text_c(x[i] + (dw - 4) / 2, yy + (hh - dh * 62 / 100) / 2,
+                       dh * 62 / 100, b, accent);
+        }
+    } else {
+        /* 数码管（默认） */
+        gfx_7seg(sx, sy, dw, dh, d0, accent, TH.panel2);
+        gfx_7seg(sx + dw + gap, sy, dw, dh, d1, accent, TH.panel2);
+    }
+}
+
 static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int serving)
 {
     u32 accent = (team == 0) ? TH.p1 : TH.p2;
@@ -592,8 +640,11 @@ static void draw_panel(const Game *g, int team, int x, int y, int w, int h, int 
     int sx = x + (w - total) / 2;
     int sy = y + 72;
 
-    gfx_7seg(sx, sy, dw, dh, g->s[team] / 10, accent, TH.panel2);
-    gfx_7seg(sx + dw + gap, sy, dw, dh, g->s[team] % 10, accent, TH.panel2);
+    {
+        int flip = (S.scoreStyle == 2 && g_last_pt_team == team &&
+                    now_ms() - g_last_point < 260) ? 1 : 0;
+        draw_score_digits(g->s[team], sx, sy, dw, dh, gap, accent, flip);
+    }
 
     /* 局点 / 赛点：呼吸脉冲 */
     if (g->phase == PH_PLAY) {
@@ -820,6 +871,93 @@ static void draw_pause(const Game *g)
     gfx_text_c(cx + cw / 2, cy + ch - 40, 18, T(STR_PAUSE_HINT), TH.muted);
 }
 
+/* 极简比分样式：整屏一个横条，左大比分 : 右大比分，远距离一眼可读 */
+static void draw_minimal_score(const Game *g, int srv, int playing, int left)
+{
+    int bw = W - 80, bx = 40, by = 118, bh = 358;
+    int lteam = left, rteam = 1 - left;
+    u32 lc = (lteam == 0) ? TH.p1 : TH.p2;
+    u32 rc = (rteam == 0) ? TH.p1 : TH.p2;
+    char b[32];
+    int cy, dsz = 150;
+
+    gfx_round_a(bx + 4, by + 8, bw, bh, 24, TH.shadow, S.theme ? 40 : 90);
+    gfx_round(bx, by, bw, bh, 26, TH.panel);
+    if (playing) {
+        gfx_outline(bx, by, bw, bh, 3, TH.serve);   /* 底边中性，具体谁发用下方色条 */
+    }
+
+    /* 谁发球：横条下方一条队伍色高亮 */
+    if (playing) {
+        int srv_left = (srv == lteam);
+        gfx_round(srv_left ? bx + 20 : W / 2 + 20, by + bh - 24,
+                  bw / 2 - 40, 8, 4, (srv == 0) ? TH.p1 : TH.p2);
+    }
+
+    /* 队名（顶部两侧） */
+    panel_names(g, lteam, bx + 40, by + 26, 26);
+    {
+        char rn[128];
+        int srvp = game_serving_player(g);
+        int srvt = game_team_of_player(srvp);
+        int cnt = (g->mode == MODE_DOUBLE) ? 2 : 1;
+        int cx = W / 2 + 40;
+        rn[0] = 0;
+        for (int k = 0; k < cnt; k++) {
+            int idx = rteam * 2 + k;
+            if (g->mode == MODE_SINGLE) idx = rteam;
+            strcat(rn, g->name[idx]);
+            if (k + 1 < cnt) strcat(rn, " / ");
+        }
+        gfx_text_r(W - 40, by + 26, 26, rn, (srvt == rteam) ? TH.serve : rc);
+    }
+
+    /* 大比分：左 / 右 两位，各占一块 */
+    cy = by + 92;
+    snprintf(b, sizeof(b), "%02d", g->s[lteam]);
+    gfx_text_c(bx + bw / 4, cy, dsz, b, lc);
+    snprintf(b, sizeof(b), "%02d", g->s[rteam]);
+    gfx_text_c(bx + bw * 3 / 4, cy, dsz, b, rc);
+    gfx_text_c(W / 2, cy + dsz / 2 - 20, 90, ":", TH.muted);
+
+    /* 局点 / 赛点：呼吸脉冲，挂在对应半区 */
+    if (g->phase == PH_PLAY) {
+        int teams[2] = { lteam, rteam };
+        for (int i = 0; i < 2; i++) {
+            int t = teams[i];
+            const char *tag = NULL;
+            u32 col = TH.serve;
+            if (game_is_match_point(g, t)) tag = T(STR_MATCH_PT);
+            else if (game_is_game_point(g, t)) { tag = T(STR_GAME_PT); col = TH.text; }
+            if (tag) {
+                float ph = (float)(now_ms() % 900) / 900.0f;
+                float k = 0.5f + 0.5f * sinf(ph * 6.2831853f);
+                int a = 30 + (int)(48.0f * k);
+                int cw2 = gfx_text_w(24, tag) + 36;
+                int ccx = i == 0 ? bx + bw / 4 : bx + bw * 3 / 4;
+                gfx_round_a(ccx - cw2 / 2, cy + dsz + 6, cw2, 40, 20, col, a);
+                gfx_text_c(ccx, cy + dsz + 12, 24, tag, col);
+            }
+        }
+    }
+
+    /* 局数圆点 */
+    {
+        int need = game_games_needed(g);
+        int x0 = bx + bw / 4 - need * 12;
+        for (int k = 0; k < need; k++)
+            gfx_round(x0 + k * 24, by + bh - 56, 14, 14, 7,
+                      (k < g->games[lteam]) ? lc : TH.panel2);
+        x0 = bx + bw * 3 / 4 - need * 12;
+        for (int k = 0; k < need; k++)
+            gfx_round(x0 + k * 24, by + bh - 56, 14, 14, 7,
+                      (k < g->games[rteam]) ? rc : TH.panel2);
+    }
+
+    draw_pause_badge(g, lteam, bx + bw / 2 - 74, by + bh - 56);
+    draw_pause_badge(g, rteam, bx + bw / 2 + 40, by + bh - 56);
+}
+
 static void draw_play(const Game *g)
 {
     int srv = game_serving_team(g);
@@ -829,10 +967,14 @@ static void draw_play(const Game *g)
     gfx_clear(TH.bg);
     draw_topbar(g);
 
-    draw_panel(g, left,     40, 106, 580, 370, playing && srv == left);
-    draw_panel(g, 1 - left, 660, 106, 580, 370, playing && srv != left);
-    draw_pause_badge(g, left,     40 + 580 - 52, 106 + 370 - 56);
-    draw_pause_badge(g, 1 - left, 660 + 580 - 52, 106 + 370 - 56);
+    if (S.scoreStyle == 4) {
+        draw_minimal_score(g, srv, playing, left);
+    } else {
+        draw_panel(g, left,     40, 106, 580, 370, playing && srv == left);
+        draw_panel(g, 1 - left, 660, 106, 580, 370, playing && srv != left);
+        draw_pause_badge(g, left,     40 + 580 - 52, 106 + 370 - 56);
+        draw_pause_badge(g, 1 - left, 660 + 580 - 52, 106 + 370 - 56);
+    }
 
     draw_serve_bar(g);
 
@@ -866,7 +1008,7 @@ enum {
     R_NAME_L, R_NAME_R, R_NAME_L2, R_NAME_R2,
     R_THEME, R_PALETTE, R_LANG, R_VOICE, R_VOLUME, R_VIBRATE,
     R_CONFIRM, R_SWAPKEY, R_BURNIN, R_CONTRAST,
-    R_PREMATCH,
+    R_SCORE_STYLE, R_PREMATCH,
     R_PRESET,
     R_START
 };
@@ -893,6 +1035,7 @@ static int rows_build(int *out)
     out[n++] = R_SWAPKEY;
     out[n++] = R_BURNIN;
     out[n++] = R_CONTRAST;
+    out[n++] = R_SCORE_STYLE;
     out[n++] = R_PREMATCH;
     out[n++] = R_PRESET;
     out[n++] = R_START;
@@ -959,6 +1102,9 @@ static void row_adjust(int row, int dir)
     case R_CONTRAST:
         S.contrast = S.contrast ? 0 : 1;
         break;
+    case R_SCORE_STYLE:
+        S.scoreStyle = (S.scoreStyle + dir + 5) % 5;
+        break;
     case R_PREMATCH:
         S.prematch = S.prematch ? 0 : 1;
         break;
@@ -1000,6 +1146,7 @@ static void row_label(int row, char *buf, int n)
     case R_SWAPKEY: snprintf(buf, (size_t)n, "%s", T(STR_SWAPKEY)); break;
     case R_BURNIN:  snprintf(buf, (size_t)n, "%s", T(STR_BURNIN)); break;
     case R_CONTRAST: snprintf(buf, (size_t)n, "%s", T(STR_CONTRAST)); break;
+    case R_SCORE_STYLE: snprintf(buf, (size_t)n, "%s", T(STR_SCORE_STYLE)); break;
     case R_PREMATCH: snprintf(buf, (size_t)n, "%s", T(STR_PREMATCH)); break;
     case R_PRESET:  snprintf(buf, (size_t)n, "%s", T(STR_PRESET)); break;
     default:        snprintf(buf, (size_t)n, "%s", T(STR_START)); break;
@@ -1062,6 +1209,13 @@ static void row_value(int row, char *buf, int n)
         break;
     case R_CONTRAST:
         snprintf(buf, (size_t)n, "%s", S.contrast ? T(STR_ON) : T(STR_OFF));
+        break;
+    case R_SCORE_STYLE:
+        snprintf(buf, (size_t)n, "%s",
+                 S.scoreStyle == 0 ? T(STR_SS_7SEG)
+                 : S.scoreStyle == 1 ? T(STR_SS_VEC)
+                 : S.scoreStyle == 2 ? T(STR_SS_FLIP)
+                 : S.scoreStyle == 3 ? T(STR_SS_CARD) : T(STR_SS_MIN));
         break;
     case R_PREMATCH:
         snprintf(buf, (size_t)n, "%s", S.prematch ? T(STR_ON) : T(STR_OFF));
@@ -2112,11 +2266,11 @@ static void settings_save(void)
         strcat(names, "\n");
     }
     snprintf(cfg, sizeof(cfg),
-             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
              S.mode, S.bestOf, S.target, S.handi[0], S.handi[1],
              S.theme, S.palette, S.lang, S.voiceMode, S.confirm,
              S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast,
-             S.colorSel[0], S.colorSel[1], S.prematch);
+             S.colorSel[0], S.colorSel[1], S.prematch, S.scoreStyle);
 
     data_write_raw("sdmc:/switch/pingpong/names.txt", names);
     data_write_raw("sdmc:/switch/pingpong/settings.txt", cfg);
@@ -2126,10 +2280,10 @@ static void settings_save(void)
 static int settings_apply_line(const char *line)
 {
     int mode, bo, tg, h0, h1, th, pal, lang, voice, conf, swap, burn, vol, vib, con;
-    int c0 = -1, c1 = -1, pm = 1;
-    int n = sscanf(line, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+    int c0 = -1, c1 = -1, pm = 1, ss = 0;
+    int n = sscanf(line, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
                    &mode, &bo, &tg, &h0, &h1, &th, &pal, &lang, &voice,
-                   &conf, &swap, &burn, &vol, &vib, &con, &c0, &c1, &pm);
+                   &conf, &swap, &burn, &vol, &vib, &con, &c0, &c1, &pm, &ss);
     if (n < 15) return 0;
 
     if (mode == MODE_DOUBLE || mode == MODE_SINGLE) S.mode = mode;
@@ -2152,6 +2306,7 @@ static int settings_apply_line(const char *line)
         if (c1 >= -1 && c1 < COLOR_N) S.colorSel[1] = c1;
     }
     if (n >= 18 && (pm == 0 || pm == 1)) S.prematch = pm;
+    if (n >= 19 && ss >= 0 && ss <= 4) S.scoreStyle = ss;
     return 1;
 }
 
@@ -2190,11 +2345,11 @@ static void preset_save(int slot)
     char path[72], cfg[512];
     preset_path(slot, path, sizeof(path));
     snprintf(cfg, sizeof(cfg),
-             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
              S.mode, S.bestOf, S.target, S.handi[0], S.handi[1],
              S.theme, S.palette, S.lang, S.voiceMode, S.confirm,
              S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast,
-             S.colorSel[0], S.colorSel[1], S.prematch);
+             S.colorSel[0], S.colorSel[1], S.prematch, S.scoreStyle);
     data_write_raw(path, cfg);
     g_msg_id = STR_PRESET_SAVED;
     g_msg_timer = 180;
@@ -2333,6 +2488,7 @@ static void match_begin(void)
     g_msg_id = -1;
     g_saved = 0;
     g_last_point = 0;
+    g_last_pt_team = -1;
     g_serve_flash_until = now_ms() + 1200;
     g_break_at = now_ms();
     g_tick_sec = 99;
@@ -2451,6 +2607,7 @@ static void commit_point(int team)
     int before;
 
     g_last_point = now_ms();
+    g_last_pt_team = team;
     g_pend_team = -1;
 
     before = game_serving_player(&G);

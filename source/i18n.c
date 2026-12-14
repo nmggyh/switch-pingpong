@@ -164,7 +164,13 @@ static const Str g_str[STR_CNT] = {
     /* 149 STR_C_GREEN        */ { "绿", "Green" },
     /* 150 STR_C_PURPLE       */ { "紫", "Purple" },
     /* 151 STR_C_YELLOW       */ { "黄", "Yellow" },
-    /* 152 STR_C_WHITE        */ { "白", "White" }
+    /* 152 STR_C_WHITE        */ { "白", "White" },
+    /* 153 STR_SCORE_STYLE    */ { "比分样式", "Score style" },
+    /* 154 STR_SS_7SEG        */ { "数码管", "7-segment" },
+    /* 155 STR_SS_VEC         */ { "大数字", "Big digits" },
+    /* 156 STR_SS_FLIP        */ { "翻页牌", "Flip board" },
+    /* 157 STR_SS_CARD        */ { "卡片局分", "Card + games" },
+    /* 158 STR_SS_MIN         */ { "极简", "Minimal" }
 };
 
 static int g_lang = 0;
