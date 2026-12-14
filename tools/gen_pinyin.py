@@ -25,7 +25,7 @@ HANZIDICT = sys.argv[1] if len(sys.argv) > 1 else \
     r"C:\Users\apple\AppData\Local\Kingsoft\WPS Office\12.1.0.29690\office6\mui\default\resource\hanzidict\hanzidict.txt"
 OUT_H = os.path.join(ROOT, "source", "pinyin_data.h")
 OUT_CHARS = os.path.join(ROOT, "tools", "_pinyin_chars.txt")
-MAX_CAND = 8
+MAX_CAND = 16
 
 # 百家姓（按常见度粗排），这些字在各自音节里优先
 SURNAMES = list("王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾"

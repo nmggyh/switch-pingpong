@@ -207,12 +207,11 @@ static void vib_init(void)
     }
 }
 
+/* 只负责把幅度发给手柄，允许 amp=0 —— 停止必须真正发出去，否则马达一直转 */
 static void vib_send(float amp)
 {
-    static const float lvl[4] = { 0.0f, 0.40f, 0.70f, 1.0f };
     if (g_vib_n <= 0) return;
-    amp *= lvl[S.vibrate & 3];
-    if (amp <= 0.0f) return;
+    if (amp < 0.0f) amp = 0.0f;
     for (int i = 0; i < g_vib_n; i++) {
         g_vib_val[i].amp_low = amp;
         g_vib_val[i].freq_low = 160.0f;
@@ -224,7 +223,9 @@ static void vib_send(float amp)
 
 static void vib_pulse(float amp, u64 ms)
 {
+    static const float lvl[4] = { 0.0f, 0.40f, 0.70f, 1.0f };
     if (g_vib_n <= 0) return;
+    amp *= lvl[S.vibrate & 3];   /* 档位关时发 0，同样会安排一次停止 */
     vib_send(amp);
     g_vib_until = now_ms() + ms;
 }
@@ -589,12 +590,15 @@ static void draw_serve_bar(const Game *g)
         int used_now = n - used;
         if (used_now < 0) used_now = 0;
         char left_s[48];
+        int tw, total, sx;
         snprintf(left_s, sizeof(left_s), T(STR_SERVE_LEFT_FMT), used);
-        gfx_text_c(W / 2, bar_y + 46, 18, left_s, TH.muted);
-        int dx = W / 2 - n * 11 + 46;
+        tw = gfx_text_w(18, left_s);                       /* 文字实际宽度 */
+        total = tw + 12 + (n - 1) * 22 + 14;               /* 文字 + 间距 + 圆点组 */
+        sx = W / 2 - total / 2;                            /* 整组一起居中，杜绝重叠 */
+        gfx_text(sx, bar_y + 46, 18, left_s, TH.muted);
         for (i = 0; i < n; i++) {
             u32 c = (i >= used_now) ? TH.serve : TH.panel2;
-            gfx_round(dx + i * 22, bar_y + 50, 14, 14, 7, c);
+            gfx_round(sx + tw + 12 + i * 22, bar_y + 48, 14, 14, 7, c);
         }
     }
 
