@@ -49,6 +49,8 @@ typedef struct {
     int volume;         /* 0 关  1 低  2 中  3 高 */
     int vibrate;        /* 0 关  1 低  2 中  3 高 */
     int contrast;       /* 0 普通  1 高对比 */
+    int colorSel[2];    /* 队色在色板中的下标，-1 = 跟随主题配色 */
+    int prematch;       /* 1 = 开赛前走选色/猜先流程 */
 } Settings;
 
 typedef struct { u32 bg, panel, panel2, text, muted, p1, p2, serve, shadow; } Theme;
@@ -62,7 +64,7 @@ static Settings S;
 static Theme TH;
 static Game G;
 
-enum { SCR_SETUP = 0, SCR_PLAY, SCR_STATS, SCR_NAME };
+enum { SCR_SETUP = 0, SCR_PLAY, SCR_STATS, SCR_NAME, SCR_PREMATCH };
 
 static int g_screen = SCR_SETUP;
 static int g_frame = 0;
@@ -89,6 +91,26 @@ static int g_pause_active = 0;
 static int g_pause_by = -1;
 static u64 g_pause_start = 0;
 static int g_pause_tick = 99;
+
+/* 赛前流程：选队色 → 猜先 → 选择权 */
+enum { PM_COLOR = 0, PM_TOSS, PM_TOSS_ANIM, PM_CHOICE, PM_SIDE, PM_SERVE, PM_DBL };
+
+static int g_pm_step = PM_COLOR;
+static int g_pm_color_slot = 0;    /* 0 左队  1 右队 */
+static int g_pm_guess_team = 0;    /* 谁猜先 */
+static int g_pm_guess_face = 0;    /* 猜 0 正 / 1 反 */
+static int g_pm_face = 0;          /* 抛球结果 */
+static int g_pm_winner = 0;        /* 猜先胜者 */
+static int g_pm_choice = 0;        /* 胜者选择：0 发球 1 接发球 2 选边 */
+static int g_pm_side_sel = 0;      /* 0 左边 1 右边 */
+static int g_pm_side_chooser = 0;  /* 谁在选边 */
+static int g_pm_serve_sel = 0;     /* 0 先发球 1 先接发球 */
+static int g_pm_serve_chooser = 0; /* 谁在选发球 */
+static int g_pm_need_serve = 0;    /* 胜者选了边，接着由对方选发球 */
+static int g_pm_dbl_sel = 0;       /* 双打：队内第几位先发 */
+static int g_pm_left_team = 0;     /* 开局显示在左边的一方 */
+static int g_pm_first_server = 0;  /* 开局先发球的一方 */
+static u64 g_pm_anim_at = 0;
 
 /* 设置页选中的模板槽 0..2 */
 static int g_preset_sel = 0;
@@ -117,6 +139,8 @@ static u64 now_ms(void) { return svcGetSystemTick() / 19200ULL; }
 
 static void settings_save(void);
 static const char *player_name(int slot);
+static void match_begin(void);
+static void match_prepare(void);
 
 static void settings_defaults(void)
 {
@@ -135,6 +159,35 @@ static void settings_defaults(void)
     S.volume = 3;
     S.vibrate = 2;
     S.contrast = 0;
+    S.colorSel[0] = S.colorSel[1] = -1;   /* 跟随主题配色 */
+    S.prematch = 1;
+}
+
+/* 队色板：6 个主色 + 白（白球比赛选白会给出提示） */
+#define COLOR_N 7
+
+static u32 color_pick(int i)
+{
+    static const u32 dark[COLOR_N] = {
+        GFX_RGB(255, 77, 77),   /* 红 */
+        GFX_RGB(52, 211, 255),  /* 蓝 */
+        GFX_RGB(255, 150, 60),  /* 橙 */
+        GFX_RGB(48, 205, 140),  /* 绿 */
+        GFX_RGB(186, 120, 255), /* 紫 */
+        GFX_RGB(255, 214, 64),  /* 黄 */
+        GFX_RGB(245, 245, 245)  /* 白 */
+    };
+    static const u32 light[COLOR_N] = {
+        GFX_RGB(206, 40, 40),
+        GFX_RGB(0, 124, 168),
+        GFX_RGB(198, 100, 0),
+        GFX_RGB(0, 132, 84),
+        GFX_RGB(124, 60, 196),
+        GFX_RGB(166, 124, 0),
+        GFX_RGB(150, 150, 150)
+    };
+    if (i < 0 || i >= COLOR_N) return TH.text;
+    return S.theme ? light[i] : dark[i];
 }
 
 static void theme_apply(void)
@@ -189,6 +242,10 @@ static void theme_apply(void)
         TH.p2 = GFX_RGB(0, 190, 255);
         TH.serve = GFX_RGB(255, 236, 0);
     }
+
+    /* 队色优先：赛前选定的颜色覆盖主题配色（-1 时继续跟随主题） */
+    if (S.colorSel[0] >= 0 && S.colorSel[0] < COLOR_N) TH.p1 = color_pick(S.colorSel[0]);
+    if (S.colorSel[1] >= 0 && S.colorSel[1] < COLOR_N) TH.p2 = color_pick(S.colorSel[1]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -807,6 +864,7 @@ enum {
     R_NAME_L, R_NAME_R, R_NAME_L2, R_NAME_R2,
     R_THEME, R_PALETTE, R_LANG, R_VOICE, R_VOLUME, R_VIBRATE,
     R_CONFIRM, R_SWAPKEY, R_BURNIN, R_CONTRAST,
+    R_PREMATCH,
     R_PRESET,
     R_START
 };
@@ -833,6 +891,7 @@ static int rows_build(int *out)
     out[n++] = R_SWAPKEY;
     out[n++] = R_BURNIN;
     out[n++] = R_CONTRAST;
+    out[n++] = R_PREMATCH;
     out[n++] = R_PRESET;
     out[n++] = R_START;
     return n;
@@ -898,6 +957,9 @@ static void row_adjust(int row, int dir)
     case R_CONTRAST:
         S.contrast = S.contrast ? 0 : 1;
         break;
+    case R_PREMATCH:
+        S.prematch = S.prematch ? 0 : 1;
+        break;
     case R_PRESET:
         g_preset_sel = (g_preset_sel + dir + 3) % 3;
         break;
@@ -936,6 +998,7 @@ static void row_label(int row, char *buf, int n)
     case R_SWAPKEY: snprintf(buf, (size_t)n, "%s", T(STR_SWAPKEY)); break;
     case R_BURNIN:  snprintf(buf, (size_t)n, "%s", T(STR_BURNIN)); break;
     case R_CONTRAST: snprintf(buf, (size_t)n, "%s", T(STR_CONTRAST)); break;
+    case R_PREMATCH: snprintf(buf, (size_t)n, "%s", T(STR_PREMATCH)); break;
     case R_PRESET:  snprintf(buf, (size_t)n, "%s", T(STR_PRESET)); break;
     default:        snprintf(buf, (size_t)n, "%s", T(STR_START)); break;
     }
@@ -997,6 +1060,9 @@ static void row_value(int row, char *buf, int n)
         break;
     case R_CONTRAST:
         snprintf(buf, (size_t)n, "%s", S.contrast ? T(STR_ON) : T(STR_OFF));
+        break;
+    case R_PREMATCH:
+        snprintf(buf, (size_t)n, "%s", S.prematch ? T(STR_ON) : T(STR_OFF));
         break;
     case R_PRESET:
         snprintf(buf, (size_t)n, T(STR_PRESET_N), g_preset_sel + 1);
@@ -1435,6 +1501,421 @@ static void draw_setup(void)
 }
 
 /* ------------------------------------------------------------------ */
+/*  赛前流程：选队色 → 猜先 → 选择权                                    */
+/*                                                                     */
+/*  ITTF 2.04/2.05：抽签胜者三选一（先发球 / 先接发球 / 选一边），        */
+/*  另一方获得剩余的那项选择。这里用抛球代替抽签，猜正反决定胜者。      */
+/* ------------------------------------------------------------------ */
+
+#define PM_CARD_Y   118
+#define PM_CARD_H   214
+#define PM_CARD_W   540
+#define PM_LX       40
+#define PM_RX       700
+#define PM_BTN_Y    440
+#define PM_BTN_H    96
+
+/* xorshift64：种子取系统 tick + 毫秒，避免依赖额外随机 API */
+static u32 pm_rand(void)
+{
+    static u64 s = 0;
+    if (s == 0) {
+        s = (u64)svcGetSystemTick() ^ ((u64)now_ms() << 21) ^ 0x9E3779B97F4A7C15ULL;
+        for (int i = 0; i < 8; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; }
+    }
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    return (u32)(s >> 32);
+}
+
+static const char *pm_name(int team)
+{
+    return G.name[G.mode == MODE_DOUBLE ? team * 2 : team];
+}
+
+static const char *color_label(int i)
+{
+    switch (i) {
+    case 0:  return T(STR_C_RED);
+    case 1:  return T(STR_C_BLUE);
+    case 2:  return T(STR_C_ORANGE);
+    case 3:  return T(STR_C_GREEN);
+    case 4:  return T(STR_C_PURPLE);
+    case 5:  return T(STR_C_YELLOW);
+    default: return T(STR_C_WHITE);
+    }
+}
+
+static void prematch_open(void)
+{
+    /* 没设过队色就跟随当前配色，保证一进来就是能直接开赛的状态 */
+    if (S.colorSel[0] < 0 || S.colorSel[0] >= COLOR_N)
+        S.colorSel[0] = (S.palette == 1) ? 2 : (S.palette == 2 ? 4 : 0);
+    if (S.colorSel[1] < 0 || S.colorSel[1] >= COLOR_N)
+        S.colorSel[1] = (S.palette == 1) ? 3 : (S.palette == 2 ? 5 : 1);
+    if (S.colorSel[1] == S.colorSel[0])
+        S.colorSel[1] = (S.colorSel[0] + 1) % COLOR_N;
+
+    g_pm_step = PM_COLOR;
+    g_pm_color_slot = 0;
+    g_pm_guess_team = 0;
+    g_pm_guess_face = 0;
+    g_pm_face = 0;
+    g_pm_winner = 0;
+    g_pm_choice = 0;
+    g_pm_side_sel = 0;
+    g_pm_side_chooser = 0;
+    g_pm_serve_sel = 0;
+    g_pm_serve_chooser = 0;
+    g_pm_need_serve = 0;
+    g_pm_dbl_sel = 0;
+    g_pm_left_team = 0;
+    g_pm_first_server = 0;
+    g_pm_anim_at = 0;
+    G.dblFirst[0] = G.dblFirst[1] = 0;
+
+    g_screen = SCR_PREMATCH;
+    theme_apply();
+    audio_sfx(SFX_NAV);
+}
+
+static void prematch_finish(void)
+{
+    G.firstServer = (unsigned char)(g_pm_first_server & 1);
+    G.startFlip = (unsigned char)(g_pm_left_team & 1);   /* 1 = 身份 1 显示在左边 */
+    if (G.mode != MODE_DOUBLE) { G.dblFirst[0] = G.dblFirst[1] = 0; }
+    settings_save();
+    match_begin();
+}
+
+/* 跳过赛前：按老行为开赛（队伍 1 先发、队伍 1 在左） */
+static void prematch_skip(void)
+{
+    g_pm_first_server = 0;
+    g_pm_left_team = 0;
+    G.dblFirst[0] = G.dblFirst[1] = 0;
+    prematch_finish();
+}
+
+static void pm_after_side(void)
+{
+    if (g_pm_need_serve) { g_pm_serve_sel = 0; g_pm_step = PM_SERVE; }
+    else if (G.mode == MODE_DOUBLE) { g_pm_dbl_sel = 0; g_pm_step = PM_DBL; }
+    else prematch_finish();
+}
+
+static void pm_toss_go(void)
+{
+    g_pm_face = (int)(pm_rand() & 1);
+    g_pm_anim_at = now_ms();
+    g_pm_step = PM_TOSS_ANIM;
+    audio_sfx(SFX_SET);
+}
+
+static void pm_choice_go(void)
+{
+    if (g_pm_choice == 0) {              /* 胜者先发球 → 对方选边 */
+        g_pm_first_server = g_pm_winner;
+        g_pm_side_chooser = 1 - g_pm_winner;
+        g_pm_need_serve = 0;
+    } else if (g_pm_choice == 1) {       /* 胜者先接发球 → 对方先发 + 选边 */
+        g_pm_first_server = 1 - g_pm_winner;
+        g_pm_side_chooser = 1 - g_pm_winner;
+        g_pm_need_serve = 0;
+    } else {                             /* 胜者选边 → 对方选发球 */
+        g_pm_side_chooser = g_pm_winner;
+        g_pm_serve_chooser = 1 - g_pm_winner;
+        g_pm_need_serve = 1;
+    }
+    g_pm_side_sel = 0;
+    g_pm_step = PM_SIDE;
+    audio_sfx(SFX_SET);
+}
+
+static void pm_side_go(void)
+{
+    g_pm_left_team = (g_pm_side_sel == 0) ? g_pm_side_chooser : (1 - g_pm_side_chooser);
+    audio_sfx(SFX_SET);
+    pm_after_side();
+}
+
+static void pm_serve_go(void)
+{
+    g_pm_first_server = (g_pm_serve_sel == 0) ? g_pm_serve_chooser : (1 - g_pm_serve_chooser);
+    audio_sfx(SFX_SET);
+    if (G.mode == MODE_DOUBLE) { g_pm_dbl_sel = 0; g_pm_step = PM_DBL; }
+    else prematch_finish();
+}
+
+static void pm_dbl_go(void)
+{
+    G.dblFirst[g_pm_first_server] = (unsigned char)(g_pm_dbl_sel & 1);
+    audio_sfx(SFX_SET);
+    prematch_finish();
+}
+
+static void pm_btn(int x, int y, int w, int h, const char *s, int sel, u32 accent)
+{
+    gfx_round(x, y, w, h, 16, sel ? accent : TH.panel);
+    gfx_text_c(x + w / 2, y + (h - 28) / 2 - 1, 28, s, sel ? TH.bg : TH.text);
+}
+
+static void draw_prematch(void)
+{
+    char b[160];
+    int i, idx;
+
+    gfx_clear(TH.bg);
+    gfx_rect(0, 0, W, 92, TH.panel);
+    gfx_rect(0, 92, W, 2, TH.panel2);
+    gfx_text(40, 12, 34, T(STR_PREMATCH), TH.text);
+    gfx_rect(40, 74, 116, 5, TH.p1);
+    gfx_rect(160, 74, 58, 5, TH.p2);
+
+    /* 步骤指示：队色 / 猜先 / 选择 */
+    idx = (g_pm_step == PM_COLOR) ? 0
+        : ((g_pm_step == PM_TOSS || g_pm_step == PM_TOSS_ANIM) ? 1 : 2);
+    {
+        const char *tags[3];
+        int x = W - 40;
+        tags[0] = T(STR_PM_STEP1); tags[1] = T(STR_PM_STEP2); tags[2] = T(STR_PM_STEP3);
+        for (i = 2; i >= 0; i--) {
+            x -= gfx_text_w(22, tags[i]);
+            gfx_text(x, 34, 22, tags[i], i == idx ? TH.serve : TH.muted);
+            x -= 34;
+            if (i > 0) gfx_rect(x + 10, 46, 14, 2, TH.panel2);
+        }
+    }
+
+    /* 双方队色卡片 */
+    for (i = 0; i < 2; i++) {
+        int x = i ? PM_RX : PM_LX;
+        int act = (g_pm_step == PM_COLOR && g_pm_color_slot == i);
+        u32 col = i ? TH.p2 : TH.p1;
+
+        gfx_round(x, PM_CARD_Y, PM_CARD_W, PM_CARD_H, 18, TH.panel);
+        if (act) gfx_outline(x, PM_CARD_Y, PM_CARD_W, PM_CARD_H, 3, TH.serve);
+        gfx_round(x + 24, PM_CARD_Y + 24, 64, 64, 12, col);
+
+        snprintf(b, sizeof(b), T(STR_TEAM_FMT), i + 1);
+        gfx_text(x + 108, PM_CARD_Y + 18, 20, b, TH.muted);
+
+        if (G.mode == MODE_DOUBLE)
+            snprintf(b, sizeof(b), "%s / %s", G.name[i * 2], G.name[i * 2 + 1]);
+        else
+            snprintf(b, sizeof(b), "%s", G.name[i]);
+        gfx_text(x + 108, PM_CARD_Y + 44, 28, b, TH.text);
+
+        snprintf(b, sizeof(b), "%s %s", T(STR_PM_STEP1), color_label(S.colorSel[i]));
+        gfx_text(x + 24, PM_CARD_Y + 108, 22, b, col);
+
+        if (S.colorSel[i] >= COLOR_N - 1)
+            gfx_text(x + 24, PM_CARD_Y + 142, 18, T(STR_WHITE_HINT), TH.serve);
+        if (act)
+            gfx_text(x + 24, PM_CARD_Y + 176, 18, "←→ · ↑↓", TH.muted);
+    }
+
+    if (g_pm_step == PM_COLOR) {
+        gfx_text_c(W / 2, 560, 20, T(STR_PM_HINT_COLOR), TH.muted);
+    } else if (g_pm_step == PM_TOSS || g_pm_step == PM_TOSS_ANIM) {
+        const char *face;
+        snprintf(b, sizeof(b), T(STR_TOSS_WHO_FMT), pm_name(g_pm_guess_team));
+        gfx_text_c(W / 2, 356, 28, b, TH.text);
+
+        if (g_pm_step == PM_TOSS_ANIM)
+            face = ((now_ms() / 90) & 1) ? T(STR_TOSS_TAILS) : T(STR_TOSS_HEADS);
+        else if (g_pm_anim_at)
+            face = g_pm_face ? T(STR_TOSS_TAILS) : T(STR_TOSS_HEADS);
+        else
+            face = "?";
+
+        gfx_dot(W / 2, 462, 64, TH.serve);
+        gfx_dot(W / 2, 462, 59, TH.panel);
+        gfx_text_c(W / 2, 442, 40, face, TH.text);
+
+        if (g_pm_step == PM_TOSS) {
+            pm_btn(W / 2 - 230, 548, 210, 74, T(STR_TOSS_HEADS), g_pm_guess_face == 0, TH.serve);
+            pm_btn(W / 2 + 20, 548, 210, 74, T(STR_TOSS_TAILS), g_pm_guess_face == 1, TH.serve);
+        }
+    } else if (g_pm_step == PM_CHOICE) {
+        snprintf(b, sizeof(b), T(STR_CHOOSE_FMT), pm_name(g_pm_winner));
+        gfx_text_c(W / 2, 368, 28, b, TH.text);
+        pm_btn(160, PM_BTN_Y, 280, PM_BTN_H, T(STR_CH_SERVE),   g_pm_choice == 0, TH.serve);
+        pm_btn(500, PM_BTN_Y, 280, PM_BTN_H, T(STR_CH_RECEIVE), g_pm_choice == 1, TH.serve);
+        pm_btn(840, PM_BTN_Y, 280, PM_BTN_H, T(STR_CH_SIDE),    g_pm_choice == 2, TH.serve);
+    } else if (g_pm_step == PM_SIDE) {
+        snprintf(b, sizeof(b), T(STR_SIDE_FMT), pm_name(g_pm_side_chooser));
+        gfx_text_c(W / 2, 368, 28, b, TH.text);
+        pm_btn(180, PM_BTN_Y, 420, PM_BTN_H, T(STR_SIDE_LEFT),  g_pm_side_sel == 0, TH.serve);
+        pm_btn(680, PM_BTN_Y, 420, PM_BTN_H, T(STR_SIDE_RIGHT), g_pm_side_sel == 1, TH.serve);
+    } else if (g_pm_step == PM_SERVE) {
+        snprintf(b, sizeof(b), T(STR_SERVE_PICK_FMT), pm_name(g_pm_serve_chooser));
+        gfx_text_c(W / 2, 368, 28, b, TH.text);
+        pm_btn(180, PM_BTN_Y, 420, PM_BTN_H, T(STR_CH_SERVE),   g_pm_serve_sel == 0, TH.serve);
+        pm_btn(680, PM_BTN_Y, 420, PM_BTN_H, T(STR_CH_RECEIVE), g_pm_serve_sel == 1, TH.serve);
+    } else {
+        snprintf(b, sizeof(b), T(STR_PM_DBL_FMT), pm_name(g_pm_first_server));
+        gfx_text_c(W / 2, 368, 28, b, TH.text);
+        pm_btn(180, PM_BTN_Y, 420, PM_BTN_H, G.name[g_pm_first_server * 2],
+               g_pm_dbl_sel == 0, TH.serve);
+        pm_btn(680, PM_BTN_Y, 420, PM_BTN_H, G.name[g_pm_first_server * 2 + 1],
+               g_pm_dbl_sel == 1, TH.serve);
+    }
+
+    if (g_pm_step == PM_DBL) {
+        snprintf(b, sizeof(b), T(STR_PM_SUMMARY_FMT),
+                 pm_name(g_pm_first_server), pm_name(g_pm_left_team));
+        gfx_text_c(W / 2, 600, 20, b, TH.muted);
+    }
+
+    gfx_rect(40, 632, W - 80, 2, TH.panel2);
+    if (g_pm_step == PM_TOSS || g_pm_step == PM_TOSS_ANIM)
+        gfx_text_c(W / 2, 652, 18, T(STR_PM_HINT_TOSS), TH.muted);
+    else if (g_pm_step == PM_COLOR)
+        gfx_text_c(W / 2, 652, 18, T(STR_PM_HINT_COLOR), TH.muted);
+    else
+        gfx_text_c(W / 2, 652, 18, T(STR_PM_HINT_PICK), TH.muted);
+
+    draw_toast();
+    status_badges();
+}
+
+static void prematch_update(u64 k, PadState *pad)
+{
+    int d = nav_dir(pad);     /* ↑↓ */
+    int a = adj_dir(pad);     /* ←→ */
+
+    if (g_pm_step == PM_TOSS_ANIM) {
+        if (now_ms() - g_pm_anim_at >= 800) {
+            g_pm_winner = (g_pm_face == g_pm_guess_face) ? g_pm_guess_team
+                                                          : (1 - g_pm_guess_team);
+            g_pm_step = PM_CHOICE;
+            g_pm_choice = 0;
+            audio_sfx(SFX_GP);
+            vib_pulse(0.40f, 90);
+        }
+        return;
+    }
+
+    if (k & HidNpadButton_X) { prematch_skip(); return; }
+
+    switch (g_pm_step) {
+    case PM_COLOR:
+        if (a) { g_pm_color_slot ^= 1; audio_sfx(SFX_NAV); }
+        if (d) {
+            int *c = &S.colorSel[g_pm_color_slot];
+            *c = (*c + d + COLOR_N) % COLOR_N;
+            if (S.colorSel[1] == S.colorSel[0])          /* 撞色就再走一格 */
+                *c = (*c + d + COLOR_N) % COLOR_N;
+            theme_apply();
+            audio_sfx(SFX_NAV);
+        }
+        if (k & HidNpadButton_A) { g_pm_step = PM_TOSS; audio_sfx(SFX_SET); }
+        else if (k & HidNpadButton_B) {
+            settings_save();
+            g_screen = SCR_SETUP;
+            audio_sfx(SFX_NAV);
+        }
+        break;
+
+    case PM_TOSS:
+        if (d) { g_pm_guess_team ^= 1; audio_sfx(SFX_NAV); }
+        if (a) { g_pm_guess_face ^= 1; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) pm_toss_go();
+        else if (k & HidNpadButton_B) { g_pm_step = PM_COLOR; audio_sfx(SFX_NAV); }
+        break;
+
+    case PM_CHOICE:
+        if (a) { g_pm_choice = (g_pm_choice + a + 3) % 3; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) pm_choice_go();
+        else if (k & HidNpadButton_B) { g_pm_step = PM_TOSS; audio_sfx(SFX_NAV); }
+        break;
+
+    case PM_SIDE:
+        if (a) { g_pm_side_sel ^= 1; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) pm_side_go();
+        else if (k & HidNpadButton_B) { g_pm_step = PM_CHOICE; audio_sfx(SFX_NAV); }
+        break;
+
+    case PM_SERVE:
+        if (a) { g_pm_serve_sel ^= 1; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) pm_serve_go();
+        else if (k & HidNpadButton_B) { g_pm_step = PM_SIDE; audio_sfx(SFX_NAV); }
+        break;
+
+    default:   /* PM_DBL */
+        if (a) { g_pm_dbl_sel ^= 1; audio_sfx(SFX_NAV); }
+        if (k & HidNpadButton_A) pm_dbl_go();
+        else if (k & HidNpadButton_B) {
+            g_pm_step = g_pm_need_serve ? PM_SERVE : PM_SIDE;
+            audio_sfx(SFX_NAV);
+        }
+        break;
+    }
+}
+
+static int pm_hit(int x, int y, int rx, int ry, int rw, int rh)
+{
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+static void prematch_touch(int x, int y)
+{
+    if (g_pm_step == PM_TOSS_ANIM) return;
+
+    if (g_pm_step == PM_COLOR) {
+        if (y >= PM_CARD_Y && y < PM_CARD_Y + PM_CARD_H) {
+            int team = (x >= PM_RX) ? 1 : 0;
+            if (team != g_pm_color_slot) {
+                g_pm_color_slot = team;
+                audio_sfx(SFX_NAV);
+                return;
+            }
+            S.colorSel[team] = (S.colorSel[team] + 1) % COLOR_N;
+            if (S.colorSel[1] == S.colorSel[0])
+                S.colorSel[team] = (S.colorSel[team] + 1) % COLOR_N;
+            theme_apply();
+            audio_sfx(SFX_NAV);
+            return;
+        }
+        g_pm_step = PM_TOSS;
+        audio_sfx(SFX_SET);
+        return;
+    }
+
+    if (g_pm_step == PM_TOSS) {
+        if (pm_hit(x, y, W / 2 - 230, 548, 210, 74)) { g_pm_guess_face = 0; pm_toss_go(); return; }
+        if (pm_hit(x, y, W / 2 + 20, 548, 210, 74)) { g_pm_guess_face = 1; pm_toss_go(); return; }
+        return;
+    }
+
+    if (g_pm_step == PM_CHOICE) {
+        for (int i = 0; i < 3; i++) {
+            if (pm_hit(x, y, 160 + i * 340, PM_BTN_Y, 280, PM_BTN_H)) {
+                g_pm_choice = i;
+                pm_choice_go();
+                return;
+            }
+        }
+        return;
+    }
+
+    if (g_pm_step == PM_SIDE) {
+        if (pm_hit(x, y, 180, PM_BTN_Y, 420, PM_BTN_H)) { g_pm_side_sel = 0; pm_side_go(); return; }
+        if (pm_hit(x, y, 680, PM_BTN_Y, 420, PM_BTN_H)) { g_pm_side_sel = 1; pm_side_go(); return; }
+        return;
+    }
+
+    if (g_pm_step == PM_SERVE) {
+        if (pm_hit(x, y, 180, PM_BTN_Y, 420, PM_BTN_H)) { g_pm_serve_sel = 0; pm_serve_go(); return; }
+        if (pm_hit(x, y, 680, PM_BTN_Y, 420, PM_BTN_H)) { g_pm_serve_sel = 1; pm_serve_go(); return; }
+        return;
+    }
+
+    if (pm_hit(x, y, 180, PM_BTN_Y, 420, PM_BTN_H)) { g_pm_dbl_sel = 0; pm_dbl_go(); return; }
+    if (pm_hit(x, y, 680, PM_BTN_Y, 420, PM_BTN_H)) { g_pm_dbl_sel = 1; pm_dbl_go(); return; }
+}
+
+/* ------------------------------------------------------------------ */
 /*  绘制：赛后统计                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -1629,13 +2110,47 @@ static void settings_save(void)
         strcat(names, "\n");
     }
     snprintf(cfg, sizeof(cfg),
-             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
              S.mode, S.bestOf, S.target, S.handi[0], S.handi[1],
              S.theme, S.palette, S.lang, S.voiceMode, S.confirm,
-             S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast);
+             S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast,
+             S.colorSel[0], S.colorSel[1], S.prematch);
 
     data_write_raw("sdmc:/switch/pingpong/names.txt", names);
     data_write_raw("sdmc:/switch/pingpong/settings.txt", cfg);
+}
+
+/* 解析一行配置（settings.txt 与 preset_N.txt 共用；旧文件只有 15 个字段也能读） */
+static int settings_apply_line(const char *line)
+{
+    int mode, bo, tg, h0, h1, th, pal, lang, voice, conf, swap, burn, vol, vib, con;
+    int c0 = -1, c1 = -1, pm = 1;
+    int n = sscanf(line, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+                   &mode, &bo, &tg, &h0, &h1, &th, &pal, &lang, &voice,
+                   &conf, &swap, &burn, &vol, &vib, &con, &c0, &c1, &pm);
+    if (n < 15) return 0;
+
+    if (mode == MODE_DOUBLE || mode == MODE_SINGLE) S.mode = mode;
+    if (bo == 3 || bo == 5 || bo == 7) S.bestOf = bo;
+    if (tg == 11 || tg == 21) S.target = tg;
+    if (h0 >= 0 && h0 <= 9) S.handi[0] = h0;
+    if (h1 >= 0 && h1 <= 9) S.handi[1] = h1;
+    if (th == 0 || th == 1) S.theme = th;
+    if (pal >= 0 && pal <= 2) S.palette = pal;
+    if (lang == 0 || lang == 1) { S.lang = lang; i18n_set(S.lang); }
+    if (voice >= 0 && voice <= 2) S.voiceMode = voice;
+    if (conf == 0 || conf == 1) S.confirm = conf;
+    if (swap == 0 || swap == 1) S.swapFollow = swap;
+    if (burn == 0 || burn == 1) S.burnin = burn;
+    if (vol >= 0 && vol <= 3) { S.volume = vol; audio_set_volume(g_muted ? 0 : S.volume); }
+    if (vib >= 0 && vib <= 3) S.vibrate = vib;
+    if (con == 0 || con == 1) S.contrast = con;
+    if (n >= 17) {
+        if (c0 >= -1 && c0 < COLOR_N) S.colorSel[0] = c0;
+        if (c1 >= -1 && c1 < COLOR_N) S.colorSel[1] = c1;
+    }
+    if (n >= 18 && (pm == 0 || pm == 1)) S.prematch = pm;
+    return 1;
 }
 
 static void settings_load(void)
@@ -1656,28 +2171,7 @@ static void settings_load(void)
     f = fopen("sdmc:/switch/pingpong/settings.txt", "rb");
     if (!f) return;
     char line[256];
-    if (fgets(line, sizeof(line), f)) {
-        int mode, bo, tg, h0, h1, th, pal, lang, voice, conf, swap, burn, vol, vib, con;
-        if (sscanf(line, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
-                   &mode, &bo, &tg, &h0, &h1, &th, &pal, &lang, &voice,
-                   &conf, &swap, &burn, &vol, &vib, &con) == 15) {
-            if (mode == MODE_DOUBLE || mode == MODE_SINGLE) S.mode = mode;
-            if (bo == 3 || bo == 5 || bo == 7) S.bestOf = bo;
-            if (tg == 11 || tg == 21) S.target = tg;
-            if (h0 >= 0 && h0 <= 9) S.handi[0] = h0;
-            if (h1 >= 0 && h1 <= 9) S.handi[1] = h1;
-            if (th == 0 || th == 1) S.theme = th;
-            if (pal >= 0 && pal <= 2) S.palette = pal;
-            if (lang == 0 || lang == 1) S.lang = lang;
-            if (voice >= 0 && voice <= 2) S.voiceMode = voice;
-            if (conf == 0 || conf == 1) S.confirm = conf;
-            if (swap == 0 || swap == 1) S.swapFollow = swap;
-            if (burn == 0 || burn == 1) S.burnin = burn;
-            if (vol >= 0 && vol <= 3) S.volume = vol;
-            if (vib >= 0 && vib <= 3) S.vibrate = vib;
-            if (con == 0 || con == 1) S.contrast = con;
-        }
-    }
+    if (fgets(line, sizeof(line), f)) settings_apply_line(line);
     fclose(f);
 }
 
@@ -1694,10 +2188,11 @@ static void preset_save(int slot)
     char path[72], cfg[512];
     preset_path(slot, path, sizeof(path));
     snprintf(cfg, sizeof(cfg),
-             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+             "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
              S.mode, S.bestOf, S.target, S.handi[0], S.handi[1],
              S.theme, S.palette, S.lang, S.voiceMode, S.confirm,
-             S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast);
+             S.swapFollow, S.burnin, S.volume, S.vibrate, S.contrast,
+             S.colorSel[0], S.colorSel[1], S.prematch);
     data_write_raw(path, cfg);
     g_msg_id = STR_PRESET_SAVED;
     g_msg_timer = 180;
@@ -1711,29 +2206,7 @@ static void preset_load(int slot)
     FILE *f = fopen(path, "rb");
     if (!f) { g_msg_id = STR_PRESET_LOADED; g_msg_timer = 120; return; }
     int ok = 0;
-    if (fgets(line, sizeof(line), f)) {
-        int mode, bo, tg, h0, h1, th, pal, lang, voice, conf, swap, burn, vol, vib, con;
-        if (sscanf(line, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
-                   &mode, &bo, &tg, &h0, &h1, &th, &pal, &lang, &voice,
-                   &conf, &swap, &burn, &vol, &vib, &con) == 15) {
-            if (mode == MODE_DOUBLE || mode == MODE_SINGLE) S.mode = mode;
-            if (bo == 3 || bo == 5 || bo == 7) S.bestOf = bo;
-            if (tg == 11 || tg == 21) S.target = tg;
-            if (h0 >= 0 && h0 <= 9) S.handi[0] = h0;
-            if (h1 >= 0 && h1 <= 9) S.handi[1] = h1;
-            if (th == 0 || th == 1) S.theme = th;
-            if (pal >= 0 && pal <= 2) S.palette = pal;
-            if (lang == 0 || lang == 1) { S.lang = lang; i18n_set(S.lang); }
-            if (voice >= 0 && voice <= 2) S.voiceMode = voice;
-            if (conf == 0 || conf == 1) S.confirm = conf;
-            if (swap == 0 || swap == 1) S.swapFollow = swap;
-            if (burn == 0 || burn == 1) S.burnin = burn;
-            if (vol >= 0 && vol <= 3) { S.volume = vol; audio_set_volume(g_muted ? 0 : S.volume); }
-            if (vib >= 0 && vib <= 3) S.vibrate = vib;
-            if (con == 0 || con == 1) S.contrast = con;
-            ok = 1;
-        }
-    }
+    if (fgets(line, sizeof(line), f)) ok = settings_apply_line(line);
     fclose(f);
     theme_apply();
     settings_save();
@@ -1759,7 +2232,7 @@ static void save_match(void)
     }
 
     data_timestamp(ts, sizeof(ts));
-    snprintf(row, sizeof(row), "%s,%s,%d,%d,%d,%d,%s,%s,\"%s\",%d-%d,%s,%d",
+    snprintf(row, sizeof(row), "%s,%s,%d,%d,%d,%d,%s,%s,\"%s\",%d-%d,%s,%d,%s,%s",
              ts,
              G.mode == MODE_DOUBLE ? T(STR_DOUBLE) : T(STR_SINGLE),
              G.bestOf, G.target, G.handicap[0], G.handicap[1],
@@ -1767,9 +2240,11 @@ static void save_match(void)
              games,
              G.games[0], G.games[1],
              G.winner >= 0 ? disp_name(&G, G.winner) : "-",
-             total_points(&G));
+             total_points(&G),
+             disp_name(&G, G.firstServer & 1),
+             disp_name(&G, G.startFlip ? 1 : 0));
 
-    g_saved = data_append("时间,模式,局数,分制,让分左,让分右,左方,右方,各局比分,局分,胜者,总得分", row);
+    g_saved = data_append("时间,模式,局数,分制,让分左,让分右,左方,右方,各局比分,局分,胜者,总得分,先发球,初始左方", row);
 
     /* 逐分明细写到独立文件 */
     if (g_saved && G.logLen > 0) {
@@ -1830,7 +2305,7 @@ static void save_summary(void)
     if (!data_write_summary(buf)) g_msg_id = STR_NOSD;
 }
 
-static void start_match(void)
+static void match_prepare(void)
 {
     memset(&G, 0, sizeof(G));
     G.mode = S.mode;
@@ -1842,7 +2317,13 @@ static void start_match(void)
     G.name[1] = player_name(1);
     G.name[2] = player_name(2);
     G.name[3] = player_name(3);
+    G.firstServer = 0;      /* 赛前流程会改写 */
+    G.startFlip = 0;
+    G.dblFirst[0] = G.dblFirst[1] = 0;
+}
 
+static void match_begin(void)
+{
     game_reset(&G);
 
     g_screen = SCR_PLAY;
@@ -1861,6 +2342,13 @@ static void start_match(void)
 
     audio_clear();
     audio_speak(VC_START);
+}
+
+static void start_match(void)
+{
+    match_prepare();
+    if (S.prematch) { prematch_open(); return; }
+    match_begin();
 }
 
 /* ITTF 4.1.1.1：报分时先报「下一回合即将发球一方」的得分，再报对方 */
@@ -2272,6 +2760,7 @@ static void stats_update(u64 k, PadState *pad)
 static void touch_tap(int x, int y)
 {
     if (g_screen == SCR_NAME) { name_editor_touch(x, y); return; }
+    if (g_screen == SCR_PREMATCH) { prematch_touch(x, y); return; }
 
     /* 暂停中：点屏幕＝结束暂停，禁止在这一下顺带记分 */
     if (g_pause_active) { pause_end(); return; }
@@ -2439,10 +2928,11 @@ int main(int argc, char **argv)
             input_recover();
         }
 
-        if      (g_screen == SCR_SETUP) setup_update(k, &g_pad);
-        else if (g_screen == SCR_PLAY)  play_update(k, &g_pad);
-        else if (g_screen == SCR_NAME)  name_editor_update(k, &g_pad);
-        else                            stats_update(k, &g_pad);
+        if      (g_screen == SCR_SETUP)    setup_update(k, &g_pad);
+        else if (g_screen == SCR_PLAY)     play_update(k, &g_pad);
+        else if (g_screen == SCR_PREMATCH) prematch_update(k, &g_pad);
+        else if (g_screen == SCR_NAME)     name_editor_update(k, &g_pad);
+        else                               stats_update(k, &g_pad);
 
         touch_poll();
         apply_burnin();
@@ -2461,6 +2951,7 @@ int main(int argc, char **argv)
             if (g_pause_active) draw_pause(&G);
             break;
         case SCR_NAME:  draw_name_editor(); break;
+        case SCR_PREMATCH: draw_prematch(); break;
         default:
             if (g_detail == 2) draw_point_log(&G, 0, g_detail_page, -1, NULL);
             else draw_stats(&G);

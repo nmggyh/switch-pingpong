@@ -28,10 +28,10 @@ int game_serve_block(const Game *g) { return g->deuce ? 1 : 2; }
 
 int game_serve_left(const Game *g) { return g->servesLeft; }
 
-/* 一局里首先发球的一方：每局交替（规则 2.13.6，上局先发球的下局先接发球） */
+/* 本局首先发球的一方：首局按猜先结果，之后每局交替（规则 2.13.6） */
 int game_first_server(const Game *g)
 {
-    return ((g->gameNo - 1) & 1) ? 1 : 0;
+    return (g->firstServer ^ ((g->gameNo - 1) & 1)) & 1;
 }
 
 static void start_serve_block(Game *g, int team)
@@ -46,8 +46,11 @@ int game_serving_player(const Game *g)
     int n = g->srvCnt[g->srvTeam] - 1;   /* 该队第几次发球（0 起） */
     if (n < 0) n = 0;
 
-    if (g->mode == MODE_DOUBLE)
-        return g->srvTeam * 2 + (n & 1);   /* 队内两人交替：第一轮甲、第二轮乙 */
+    if (g->mode == MODE_DOUBLE) {
+        /* 队内两人交替；首轮由谁发由猜先后指定（规则 2.13.4 允许该对自行决定） */
+        int first = g->dblFirst[g->srvTeam] & 1;
+        return g->srvTeam * 2 + ((n + first) & 1);
+    }
 
     return g->srvTeam;
 }
@@ -110,7 +113,7 @@ void game_reset(Game *g)
     g->phase = PH_PLAY;
     g->gameWinner = -1;
     g->winner = -1;
-    g->flip = 0;
+    g->flip = g->startFlip ? 1 : 0;   /* 开局朝向由猜先选边决定 */
     g->decidedDone = 0;
     g->histLen = 0;
     g->pauseUsed[0] = g->pauseUsed[1] = 0;   /* 暂停每场一次，开赛清零（不进比分快照） */

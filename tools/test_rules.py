@@ -13,10 +13,12 @@ SINGLE, DOUBLE = 0, 1
 
 
 class Game:
-    def __init__(self, mode=SINGLE, target=11, bestOf=5):
+    def __init__(self, mode=SINGLE, target=11, bestOf=5, first_srv=0, dbl_first=(0, 0)):
         self.mode = mode
         self.target = target
         self.bestOf = bestOf
+        self.first_srv = first_srv            # 猜先结果：首局先发球的一方
+        self.dbl_first = dbl_first            # 双打：各队首轮由队内第几位先发
         self.s = [0, 0]
         self.games = [0, 0]
         self.gameNo = 1
@@ -36,7 +38,7 @@ class Game:
         return 1 if self.deuce else 2
 
     def first_server(self):
-        return 1 if ((self.gameNo - 1) & 1) else 0
+        return (self.first_srv ^ ((self.gameNo - 1) & 1)) & 1
 
     def start_block(self, team):
         self.srvTeam = team & 1
@@ -46,7 +48,7 @@ class Game:
     def serving_player(self):
         n = max(self.srvCnt[self.srvTeam] - 1, 0)
         if self.mode == DOUBLE:
-            return self.srvTeam * 2 + (n & 1)
+            return self.srvTeam * 2 + ((n + self.dbl_first[self.srvTeam]) & 1)
         return self.srvTeam
 
     def advance_serve(self):
@@ -220,5 +222,45 @@ before = (g.srvTeam, g.servesLeft, g.s[:])
 g.add(0)
 g.undo()
 check("撤销后发球状态一起回滚", (g.srvTeam, g.servesLeft, g.s) == before)
+
+# --- 猜先：首局先发球方可以是被指定的一方 ------------------------------
+g = Game(first_srv=1)
+check("猜先选右队先发", g.srvTeam == 1 and g.serving_player() == 1)
+seq = []
+for i in range(4):
+    seq.append(g.serving_player())
+    g.add(i % 2)
+check("右队先发后按 2 分交替", seq == [1, 1, 0, 0])
+
+g = Game(first_srv=1)
+for _ in range(11):
+    g.add(0)
+check("右队先发也能正常结束一局", g.phase == "GAME" and g.games[0] == 1)
+g.next_game()
+check("第二局由左队先发（首局先发的下局先接）", g.srvTeam == 0)
+check("第三局又回到右队先发", (g.gameNo == 2) and g.first_server() == 0)
+
+g = Game(first_srv=1, bestOf=7)
+for _ in range(3):
+    for _ in range(11):
+        g.add(0)
+    g.next_game()
+check("每一局先发球方都按首局结果交替",
+      g.first_server() == ((1 ^ ((g.gameNo - 1) & 1)) & 1))
+
+# --- 双打：先发球的一对可以指定队内谁先发 -------------------------------
+g = Game(mode=DOUBLE, dbl_first=(1, 0))
+seq = []
+for i in range(4):
+    seq.append(g.serving_player())
+    g.add(i % 2)
+check("双打指定乙先发：1,1,2,2", seq == [1, 1, 2, 2])
+
+g = Game(mode=DOUBLE, first_srv=1, dbl_first=(0, 1))
+seq = []
+for i in range(2):
+    seq.append(g.serving_player())
+    g.add(i % 2)
+check("右队先发且指定第二位：3,3", seq == [3, 3])
 
 print("\nALL RULE TESTS PASSED")

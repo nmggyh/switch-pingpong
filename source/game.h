@@ -86,6 +86,11 @@ typedef struct {
     int flip;
     int decidedDone;
 
+    /* 赛前猜先结果：整场不变，所以不进比分快照（撤销不会改动它们） */
+    unsigned char firstServer;   /* 第一局先发球的一方 0/1 */
+    unsigned char startFlip;     /* 开局朝向：1 = 身份 1 显示在左边 */
+    unsigned char dblFirst[2];   /* 双打：该队首轮由队内第几位先发 0/1 */
+
     int gsCount;
     int gs[GAME_MAX_GAMES][2];
 
