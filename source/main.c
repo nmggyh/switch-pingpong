@@ -836,7 +836,9 @@ static void draw_play(const Game *g)
 
     draw_serve_bar(g);
 
-    if (g->flip) chip(40, 500, T(STR_SWAPPED), 16, TH.bg, TH.serve);
+    /* 只有相对开局朝向真的换过边，才提示「已交换场地」 */
+    if (g->flip != (g->startFlip ? 1 : 0))
+        chip(40, 500, T(STR_SWAPPED), 16, TH.bg, TH.serve);
 
     gfx_rect(40, 574, W - 80, 2, TH.panel2);
     gfx_text_c(W / 2, 594, 18, T(STR_HINT_PLAY), TH.muted);
